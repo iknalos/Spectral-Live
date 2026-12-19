@@ -30,7 +30,12 @@ adb shell am force-stop "$PKG"
 echo "== 3. update in place to build 99999"
 VERSION_CODE=99999 gradle assembleDebug --no-daemon
 adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell dumpsys package "$PKG" | grep -m1 versionCode | tee /dev/stderr | grep -q "versionCode=99999"
+VC_LINE=$(adb shell dumpsys package "$PKG" | grep -m1 versionCode || true)
+echo "installed: $VC_LINE"
+case "$VC_LINE" in
+  *versionCode=99999*) ;;
+  *) echo "::error::the update did not install over the old build"; exit 1 ;;
+esac
 adb shell am start -W -n "$PKG/.MainActivity"
 sleep 6
 adb exec-out screencap -p > shots/after-update.png
