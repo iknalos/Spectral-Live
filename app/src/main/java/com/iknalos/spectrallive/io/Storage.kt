@@ -44,7 +44,10 @@ object Storage {
             val r = context.contentResolver
             val uri = r.insert(collection, values) ?: throw IllegalStateException("Android refused to create $name")
             try {
-                r.openOutputStream(uri)?.use { write(it.buffered(1 shl 16)) } ?: throw IllegalStateException("cannot write $name")
+                // flush the buffer before the stream closes: without it anything under 64 KB (the
+                // Diagnostics text) was lost and bigger files lost their last part
+                r.openOutputStream(uri)?.use { raw -> raw.buffered(1 shl 16).let { b -> write(b); b.flush() } }
+                    ?: throw IllegalStateException("cannot write $name")
                 values.clear()
                 values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                 r.update(uri, values, null, null)

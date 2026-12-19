@@ -116,15 +116,55 @@ class U3vStream(
         dev.writeU32(sirm + SIRM_PAYLOAD_COUNT, tCount.toLong())
         dev.writeU32(sirm + SIRM_TRANSFER1, final1.toLong())
         dev.writeU32(sirm + SIRM_TRANSFER2, 0)
-        log("Stream: ${reqPayload / 1024} KB per frame = $tCount x ${tSize / 1024} KB + $final1 B; leader $leaderB B, trailer $trailerB B")
+        val packet = link.streamMaxPacket.coerceAtLeast(64)
+        log("Stream: ${reqPayload / 1024} KB per frame = $tCount x ${tSize / 1024} KB + $final1 B; leader $leaderB B, trailer $trailerB B " +
+            "(camera asks: payload $reqPayload B, leader $reqLeader B, trailer $reqTrailer B, alignment $alignment B, SI info 0x%08X; USB packet $packet B)".format(info))
         payload = ByteArray((tSize.toLong() * tCount + final1).toInt().coerceAtLeast(reqPayload.toInt()))
-        leader = ByteArray(leaderB)
-        trailer = ByteArray(trailerB)
+        // leader and trailer are read with whole USB packets: a read that is not whole packets fails
+        // ("babble") if the camera sends more than it holds; a short packet still ends the read
+        leader = ByteArray(align(leaderB.toLong(), packet).toInt())
+        trailer = ByteArray(align(trailerB.toLong(), packet).toInt())
+        traced = 0
         layout = l
         return l
     }
 
     fun enable() = dev.writeU32(sirm + SIRM_CONTROL, 1)
+
+    /**
+     * Hands the image buffer of the frame just read to the caller and puts [next] (same size) in
+     * its place, so the next read can start at once while the caller unpacks this one.
+     */
+    fun exchangePayload(next: ByteArray): ByteArray {
+        require(next.size == payload.size) { "buffer of ${next.size} B, the stream needs ${payload.size} B" }
+        val filled = payload
+        payload = next
+        return filled
+    }
+
+    val payloadBytes: Int get() = payload.size
+
+    /** pictures traced into the log so far (the first few good and broken ones, for Diagnostics) */
+    private var traced = 0
+    private var goodTraced = 0
+    private var trace: StringBuilder? = null
+    private var runSize = -1
+    private var runCount = 0
+
+    private fun traceRead(r: Int) {
+        val t = trace ?: return
+        if (r == runSize) { runCount++; return }
+        flushRun(t)
+        runSize = r; runCount = 1
+    }
+
+    private fun flushRun(t: StringBuilder) {
+        if (runCount > 0) t.append(if (runCount > 1) " ${runSize}x$runCount" else " $runSize")
+        runSize = -1; runCount = 0
+    }
+
+    private fun hex(b: ByteArray, n: Int): String =
+        (0 until minOf(n, 16)).joinToString("") { "%02X".format(b[it]) } + if (n > 16) "…" else ""
 
     /**
      * Reads the next whole frame (blocking up to about [timeoutMs]). Returns null on timeout or a
@@ -153,6 +193,8 @@ class U3vStream(
         }
         val blockId = lb.getLong(8)
         val payloadType = if (n >= 20) lb.getShort(18).toInt() and 0xFFFF else 0
+        trace = if (goodTraced < 2 || framesBad < 3) StringBuilder("leader $n B [${hex(leader, n)}]; image reads:") else null
+        runSize = -1; runCount = 0
         // still read the rest of a non-image block, so the next leader lines up
         val notImage = payloadType != 1 && payloadType != 0x4001
         val ts = if (n >= 28) lb.getLong(20) else 0L
@@ -200,6 +242,7 @@ class U3vStream(
                     trailerLen = r
                     break@transfers
                 }
+                traceRead(r)
                 if (r == 0 && inThis == 0 && !zlpSkipped) { zlpSkipped = true; continue }   // empty packet closing the last transfer
                 got += r
                 inThis += r
@@ -236,6 +279,7 @@ class U3vStream(
                 break
             }
         }
+        trace?.let { t -> flushRun(t); t.append("; trailer ${if (trailerSeen) "inside the image data" else "read"} $tn B" + if (tn > 0) " [${hex(trailer, tn)}]" else "") }
         if (tn < 12 || le32(trailer, 0) != TRAILER_MAGIC) {
             val then = when {
                 tn < 0 -> "nothing within 1 s"
@@ -258,13 +302,19 @@ class U3vStream(
         val expected = w.toLong() * h * bitsPerPixel(pf) / 8
         if (expected > 0 && got < expected) return bad("incomplete frame ($got of $expected bytes)")
         framesOk++
+        trace?.let { if (goodTraced < 2) { goodTraced++; traced++; log("Good picture $blockId (${w}x$h, $got B) read trace: $it") } }
+        trace = null
         return RawFrame(blockId, pf, w, h, ox, oy, ts, payload, minOf(valid, got.toLong()).toInt(), status)
     }
 
     private fun bad(why: String): RawFrame? {
         framesBad++
         lastProblem = why
-        if (framesBad <= 3) log("Broken picture: $why")
+        if (framesBad <= 3) {
+            log("Broken picture: $why")
+            trace?.let { log("  read trace: $it"); traced++ }
+        }
+        trace = null
         return null
     }
 

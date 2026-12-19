@@ -3,11 +3,13 @@ package com.iknalos.spectrallive.camera
 import com.iknalos.spectrallive.genicam.NodeMap
 import com.iknalos.spectrallive.usb.DeviceInfo
 import com.iknalos.spectrallive.usb.Pfnc
+import com.iknalos.spectrallive.usb.RawFrame
 import com.iknalos.spectrallive.usb.U3vDevice
 import com.iknalos.spectrallive.usb.U3vStream
 import com.iknalos.spectrallive.usb.UsbLink
 import com.iknalos.spectrallive.usb.unpackTo12
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
@@ -107,6 +109,12 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
     private val latestRef = AtomicReference<Frame?>(null)
     private val pool = ArrayBlockingQueue<ShortArray>(4)
     private var thread: Thread? = null
+    private var reader: Thread? = null
+    /** newest picture read but not yet unpacked (older ones are dropped, never queued up) */
+    private val handoff = ArrayBlockingQueue<RawFrame>(1)
+    /** empty image buffers for the stream to read into */
+    private val spare = ArrayBlockingQueue<ByteArray>(3)
+    @Volatile var dropped = 0L; private set
     private val lock = Any()
 
     fun open() {
@@ -288,23 +296,47 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         stream.disable()
         stream.drain()
         stream.configure()
+        handoff.clear()
+        spare.clear()
+        // buffers ready before the first picture (a 10 MB allocation between reads is a pause too)
+        repeat(3) { spare.offer(ByteArray(stream.payloadBytes)) }
         if (has("TLParamsLocked")) try { nodes.setInt("TLParamsLocked", 1) } catch (e: Exception) { log("Lock settings: ${e.message}") }
         stream.enable()
-        nodes.execute("AcquisitionStart")
         streaming = true
         lastError = null
-        val t = Thread({ grabLoop() }, "camera-grab")
+        // one thread only reads USB (a read is always waiting, so the camera never has to hold a
+        // picture back); another unpacks. While unpacking took its time between reads, the camera's
+        // small buffer overflowed: only the first picture came through. Both run before the camera
+        // is told to start, so a read is already waiting for the first picture.
+        val r = Thread({ readLoop() }, "camera-usb")
+        r.priority = Thread.MAX_PRIORITY
+        val t = Thread({ processLoop() }, "camera-unpack")
         t.priority = Thread.MAX_PRIORITY - 1
+        reader = r
         thread = t
+        r.start()
         t.start()
+        try {
+            nodes.execute("AcquisitionStart")
+        } catch (e: Exception) {
+            streaming = false
+            reader?.join(3000); reader = null
+            thread?.join(3000); thread = null
+            stream.disable()
+            throw e
+        }
         log("Streaming started")
     }
 
     private fun stopInternal() {
         if (!streaming) return
         streaming = false
+        reader?.join(3000)
+        reader = null
         thread?.join(3000)
         thread = null
+        handoff.clear()
+        if (dropped > 0) log("$dropped pictures skipped while the phone was still unpacking the one before")
         try { if (has("AcquisitionStop")) nodes.execute("AcquisitionStop") } catch (e: Exception) { log("Stop: ${e.message}") }
         stream.disable()
         try { if (has("TLParamsLocked")) nodes.setInt("TLParamsLocked", 0) } catch (_: Exception) { }
@@ -312,11 +344,10 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         log("Streaming stopped")
     }
 
-    private fun grabLoop() {
+    /** Reads pictures from USB without pause; hands each one over and goes straight back to reading. */
+    private fun readLoop() {
         var misses = 0
-        val times = ArrayDeque<Long>()
-        var seenGen = -1L
-        var settleLeft = 0
+        dropped = 0
         while (streaming) {
             val raw = try {
                 stream.readFrame(2000)
@@ -331,13 +362,45 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
             }
             misses = 0
             lastError = null
+            // take the filled buffer, give the stream an empty one: the next read starts now
+            val filled = stream.exchangePayload(spare.poll() ?: ByteArray(stream.payloadBytes))
+            val own = RawFrame(raw.blockId, raw.pixelFormat, raw.width, raw.height, raw.offsetX, raw.offsetY,
+                raw.timestamp, filled, raw.validBytes, raw.status)
+            while (!handoff.offer(own)) {
+                // the unpacker is still busy with an older picture: drop that one, keep the newest
+                handoff.poll()?.let { old -> dropped++; recycle(old.data) }
+            }
+        }
+    }
+
+    private fun recycle(buf: ByteArray) {
+        if (buf.size == stream.payloadBytes) spare.offer(buf)
+    }
+
+    private fun processLoop() {
+        val times = ArrayDeque<Long>()
+        var seenGen = -1L
+        var settleLeft = 0
+        while (streaming) {
+            val raw = try { handoff.poll(200, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { null } ?: continue
+            try { process(raw, times, seenGen, settleLeft).let { (g, s) -> seenGen = g; settleLeft = s } }
+            finally { recycle(raw.data) }
+        }
+        latestRef.getAndSet(null)?.release()
+    }
+
+    /** Unpacks one picture and publishes it; returns the settings generation seen and frames left to settle. */
+    private fun process(raw: RawFrame, times: ArrayDeque<Long>, seenGenIn: Long, settleIn: Int): Pair<Long, Int> {
+        var seenGen = seenGenIn
+        var settleLeft = settleIn
+        run {
             val n = raw.width * raw.height
-            if (n <= 0) continue
+            if (n <= 0) return seenGen to settleLeft
             var buf = pool.poll()
             if (buf == null || buf.size != n) buf = ShortArray(n)
             if (!unpackTo12(raw.pixelFormat, raw.data, raw.validBytes, raw.width, raw.height, buf)) {
                 lastError = "The camera sends ${Pfnc.name(raw.pixelFormat)}, which the app cannot read"
-                continue
+                return seenGen to settleLeft
             }
             val a = applied
             if (a.gen != seenGen) { seenGen = a.gen; settleLeft = 3 }
@@ -352,7 +415,7 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
             while (times.size > 1 && now - times.first() > 2000) times.removeFirst()
             fps = if (times.size >= 2) (times.size - 1) * 1000.0 / (now - times.first()).coerceAtLeast(1) else 0.0
         }
-        latestRef.getAndSet(null)?.release()
+        return seenGen to settleLeft
     }
 
     /** The newest frame, acquired for the caller (call [Frame.release] when done), or null. */
