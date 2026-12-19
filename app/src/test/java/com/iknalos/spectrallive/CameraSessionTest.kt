@@ -226,6 +226,24 @@ class CameraSessionTest {
     }
 
     @Test
+    fun emptyPacketsAfterWholePacketTransfersAreSkipped() {
+        // 1024 x 1100 x 2 = 2 x 1 MiB + 155,648 B: every transfer ends on a whole packet, each
+        // followed by an empty packet, the last one just before the trailer
+        val cam = FakeU3vCamera(sensorWidth = 1024, sensorHeight = 1100, zlpAfterFull = true)
+        streamsWith(cam, cam)
+    }
+
+    @Test
+    fun trailerArrivingWithTheLastImageBytesIsFound() {
+        // 4096-byte alignment: the final transfer (157,696 B, whole packets) is padded to 159,744, so
+        // the last read asks for more than the image and the trailer packet completes it
+        val cam = FakeU3vCamera(sensorWidth = 1024, sensorHeight = 1101, alignShift = 12)
+        val log = ArrayList<String>()
+        streamsWith(cam, cam, log)
+        assertTrue(log.toString(), log.none { it.startsWith("Broken picture") })
+    }
+
+    @Test
     fun dartLockFlagIsADescriptionVariable() {
         // the dart's TLParamsLocked points to an Integer with its own <Value> ("nAF13"): writable
         val cam = FakeU3vCamera(dartLock = true)

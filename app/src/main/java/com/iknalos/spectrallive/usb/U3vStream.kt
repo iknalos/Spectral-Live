@@ -64,6 +64,8 @@ class U3vStream(
     @Volatile var readBytes = FIRST_READ; private set
 
     var layout: StreamLayout? = null; private set
+    /** a leader that arrived where a trailer was expected, kept for the next picture */
+    private var stashedLeader: ByteArray? = null
     private var payload = ByteArray(0)
     private var leader = ByteArray(0)
     private var trailer = ByteArray(0)
@@ -81,6 +83,7 @@ class U3vStream(
 
     /** Reads whatever the camera still has queued from an earlier run, so the next frame starts clean. */
     fun drain() {
+        stashedLeader = null
         val buf = ByteArray(64 * 1024)
         var total = 0
         val until = System.currentTimeMillis() + 1500
@@ -137,7 +140,13 @@ class U3vStream(
         while (true) {
             val left = (until - System.currentTimeMillis()).toInt()
             if (left <= 0) return null
-            n = link.streamIn(leader, 0, minOf(leader.size, readBytes), left)
+            val kept = stashedLeader
+            if (kept != null) {
+                // the previous picture's trailer read got this picture's leader instead: use it
+                stashedLeader = null
+                n = minOf(kept.size, leader.size)
+                kept.copyInto(leader, 0, 0, n)
+            } else n = link.streamIn(leader, 0, minOf(leader.size, readBytes), left)
             if (n < 0) return null
             lb = ByteBuffer.wrap(leader, 0, n).order(ByteOrder.LITTLE_ENDIAN)
             if (n >= 12 && lb.getInt(0) == LEADER_MAGIC) break
@@ -160,6 +169,7 @@ class U3vStream(
         // (not a whole number of packets) or an empty one ends the camera's transfer.
         var got = 0
         var trailerSeen = false
+        var trailerLen = 0
         var ended = false
         val packet = link.streamMaxPacket.coerceAtLeast(64)
         val pieces = ArrayList<Int>(l.transferCount + 1)
@@ -187,6 +197,7 @@ class U3vStream(
                     // frame ended early: the trailer came instead of more data
                     System.arraycopy(payload, got, trailer, 0, r)
                     trailerSeen = true
+                    trailerLen = r
                     break@transfers
                 }
                 if (r == 0 && inThis == 0 && !zlpSkipped) { zlpSkipped = true; continue }   // empty packet closing the last transfer
@@ -197,18 +208,51 @@ class U3vStream(
             if (ended) break                // the image data ended before the layout said
         }
 
-        // 3. trailer
+        // The trailer can arrive in the same read as the last image bytes: when the image ends on a
+        // whole USB packet and the read asked for more (the final transfer is padded up to the
+        // camera's alignment), the camera's short trailer packet completes that read. Find it at the
+        // end by its magic and its own size field.
+        if (!trailerSeen && got >= 12) {
+            for (pos in maxOf(0, got - trailer.size)..(got - 12)) {
+                if (le32(payload, pos) == TRAILER_MAGIC && le16(payload, pos + 6) == got - pos) {
+                    System.arraycopy(payload, pos, trailer, 0, got - pos)
+                    trailerSeen = true
+                    trailerLen = got - pos
+                    got = pos
+                    break
+                }
+            }
+        }
+
+        // 3. trailer (an empty packet may close the last image transfer first: skip a few)
         var status = 0
         var valid = got.toLong()
-        val tn = if (trailerSeen) trailer.size else link.streamIn(trailer, 0, minOf(trailer.size, readBytes), 1000)
-        if (tn >= 12) {
-            val tb = ByteBuffer.wrap(trailer).order(ByteOrder.LITTLE_ENDIAN)
-            if (tb.getInt(0) == TRAILER_MAGIC) {
-                status = tb.getShort(16).toInt() and 0xFFFF
-                if (tn >= 28 || trailerSeen) valid = tb.getLong(20)
-                if (tb.getLong(8) != blockId) return bad("trailer belongs to another frame")
-            } else return bad("no trailer after the image")
-        } else return bad("no trailer after the image")
+        var tn = trailerLen
+        if (!trailerSeen) {
+            var empties = 0
+            while (true) {
+                tn = link.streamIn(trailer, 0, minOf(trailer.size, readBytes), 1000)
+                if (tn == 0 && empties++ < 3) continue
+                break
+            }
+        }
+        if (tn < 12 || le32(trailer, 0) != TRAILER_MAGIC) {
+            val then = when {
+                tn < 0 -> "nothing within 1 s"
+                tn == 0 -> "only empty packets"
+                tn >= 12 && le32(trailer, 0) == LEADER_MAGIC -> {
+                    stashedLeader = trailer.copyOf(tn)
+                    "the next picture's leader"
+                }
+                tn >= 4 -> "$tn bytes starting 0x%08X".format(le32(trailer, 0))
+                else -> "$tn bytes"
+            }
+            return bad("no trailer after the image ($got of ${l.payloadBytes} image bytes, then $then)")
+        }
+        val tb = ByteBuffer.wrap(trailer).order(ByteOrder.LITTLE_ENDIAN)
+        status = tb.getShort(16).toInt() and 0xFFFF
+        if (tn >= 28) valid = tb.getLong(20)
+        if (tb.getLong(8) != blockId) return bad("trailer belongs to another frame")
         if (status != 0) return bad("camera flagged the frame: ${U3vDevice.statusName(status)}")
         if (notImage) return bad("payload type 0x%04X is not an image".format(payloadType))
         val expected = w.toLong() * h * bitsPerPixel(pf) / 8
@@ -220,6 +264,10 @@ class U3vStream(
     private fun bad(why: String): RawFrame? {
         framesBad++
         lastProblem = why
+        if (framesBad <= 3) log("Broken picture: $why")
         return null
     }
+
+    private fun le32(b: ByteArray, at: Int): Int = ByteBuffer.wrap(b, at, 4).order(ByteOrder.LITTLE_ENDIAN).getInt(at)
+    private fun le16(b: ByteArray, at: Int): Int = (ByteBuffer.wrap(b, at, 2).order(ByteOrder.LITTLE_ENDIAN).getShort(at).toInt()) and 0xFFFF
 }

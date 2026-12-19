@@ -31,6 +31,8 @@ class FakeU3vCamera(
     private val silentReads: Set<Long> = emptySet(),
     /** like the real dart: TLParamsLocked points to a description variable (<Value>), not a register */
     private val dartLock: Boolean = false,
+    /** send an empty packet (ZLP) after every image transfer that ends on a whole packet */
+    private val zlpAfterFull: Boolean = false,
 ) : UsbLink {
 
     companion object {
@@ -378,11 +380,13 @@ class FakeU3vCamera(
             if (pos >= img.size) break
             val m = minOf(size, img.size - pos)
             stream.addLast(img.copyOfRange(pos, pos + m)); pos += m
+            if (zlpAfterFull && m % PACKET == 0) stream.addLast(ByteArray(0))
         }
         for (f in listOf(final1, final2)) {
             if (f <= 0 || pos >= img.size) continue
             val m = minOf(f, img.size - pos)
             stream.addLast(img.copyOfRange(pos, pos + m)); pos += m
+            if (zlpAfterFull && m % PACKET == 0) stream.addLast(ByteArray(0))
         }
         if (pos < img.size) streamErrors += "stream layout holds $pos of ${img.size} bytes"
         val trailer = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
@@ -400,8 +404,10 @@ class FakeU3vCamera(
         // smaller than what is coming gets "babble" (an error).
         if (stream.isEmpty()) queueFrame()
         var n = 0
+        var zlp = false
         while (n < len) {
             val c = stream.peekFirst() ?: break
+            if (c.isEmpty()) { stream.pollFirst(); streamPos = 0; zlp = true; break }   // empty packet ends the request
             if (streamPos == 0) {
                 val maxLeader = u32(SIRM + 0x18).toInt()
                 val maxTrailer = u32(SIRM + 0x2C).toInt()
@@ -427,7 +433,7 @@ class FakeU3vCamera(
             }
         }
         Thread.sleep(0, 200_000)
-        return if (n == 0) -1 else n
+        return if (n == 0 && !zlp) -1 else n
     }
 
     /** position inside the first queued stream transfer (partly read by an earlier request) */
