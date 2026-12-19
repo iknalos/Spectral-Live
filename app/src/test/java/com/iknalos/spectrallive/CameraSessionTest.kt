@@ -178,17 +178,16 @@ class CameraSessionTest {
         assertTrue("stream errors: ${cam.streamErrors}", cam.streamErrors.isEmpty())
     }
 
-    /** A phone whose USB reads fail at once above [limit] bytes (no kernel memory for them). */
+    /** A phone that refuses to queue USB reads above [limit] bytes (no kernel memory for them). */
     private class RefusesBigReads(val cam: FakeU3vCamera, val limit: Int) : UsbLink by cam {
         var refused = 0
-        override fun streamIn(buf: ByteArray, offset: Int, len: Int, timeoutMs: Int): Int =
-            if (len > limit) { refused++; -1 } else cam.streamIn(buf, offset, len, timeoutMs)
+        override fun streamOpen(size: Int, count: Int): Int =
+            if (size > limit) { refused++; 0 } else cam.streamOpen(size, count)
     }
 
-    /** A phone that quietly returns at most [cap] bytes per read, whatever was asked. */
+    /** A phone whose reads finish after at most [cap] bytes, whatever size was queued. */
     private class ReturnsLess(val cam: FakeU3vCamera, val cap: Int) : UsbLink by cam {
-        override fun streamIn(buf: ByteArray, offset: Int, len: Int, timeoutMs: Int): Int =
-            cam.streamIn(buf, offset, minOf(len, cap), timeoutMs)
+        override fun streamOpen(size: Int, count: Int): Int = cam.streamOpen(minOf(size, cap), count)
     }
 
     private fun streamsWith(link: UsbLink, cam: FakeU3vCamera, log: MutableList<String> = ArrayList()) {
@@ -206,6 +205,8 @@ class CameraSessionTest {
             s.stop()
         }
         assertTrue("stream errors: ${cam.streamErrors}", cam.streamErrors.isEmpty())
+        assertEquals("single reads while streaming", 0, cam.syncReadsWhileStreaming)
+        assertTrue("reads waiting: ${cam.maxWaitingReads}", cam.maxWaitingReads >= 8)
     }
 
     @Test
@@ -216,7 +217,7 @@ class CameraSessionTest {
         val log = ArrayList<String>()
         streamsWith(link, cam, log)
         assertTrue("never refused", link.refused > 0)
-        assertTrue(log.toString(), log.any { "reading 64 KB at a time" in it })
+        assertTrue(log.toString(), log.any { "USB reads waiting: 64 x 64 KB" in it })
     }
 
     @Test

@@ -396,6 +396,35 @@ class FakeU3vCamera(
     }
 
     override fun streamIn(buf: ByteArray, offset: Int, len: Int, timeoutMs: Int): Int {
+        // the real dart's buffer overflows in the gap between two such reads while it streams
+        if (siEnabled() && acquiring) syncReadsWhileStreaming++
+        return take(buf, offset, len, timeoutMs)
+    }
+
+    /** single synchronous reads made while the camera was streaming (the real dart drops pictures then) */
+    @Volatile var syncReadsWhileStreaming = 0; private set
+    /** most reads the driver ever kept waiting */
+    @Volatile var maxWaitingReads = 0; private set
+    private var reqSize = 0
+    private var reqBuf = ByteArray(0)
+
+    override fun streamOpen(size: Int, count: Int): Int {
+        reqSize = size
+        reqBuf = ByteArray(size)
+        maxWaitingReads = maxOf(maxWaitingReads, count)
+        return count
+    }
+
+    override fun streamNext(timeoutMs: Int): ByteBuffer? {
+        check(reqSize > 0) { "streamNext without streamOpen" }
+        if (closed) throw IllegalStateException("closed")
+        val n = take(reqBuf, 0, reqSize, timeoutMs)
+        return if (n < 0) null else ByteBuffer.wrap(reqBuf, 0, n).slice()
+    }
+
+    override fun streamClose() { reqSize = 0 }
+
+    private fun take(buf: ByteArray, offset: Int, len: Int, timeoutMs: Int): Int {
         if (closed) return -1
         if (!(siEnabled() && acquiring)) { Thread.sleep(minOf(timeoutMs, 5).toLong()); return -1 }
         // Real USB bulk behaviour: a request takes whole 1024-byte packets from the camera's data and

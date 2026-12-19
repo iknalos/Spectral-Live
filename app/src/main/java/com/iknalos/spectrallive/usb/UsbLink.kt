@@ -11,8 +11,29 @@ interface UsbLink {
     /** Reads one control acknowledge into [buf]; returns bytes read or a negative number (timeout/error). */
     fun controlIn(buf: ByteArray, len: Int, timeoutMs: Int): Int
 
-    /** Reads up to [len] bytes from the stream pipe into [buf] at [offset]; negative on timeout/error. */
+    /**
+     * One read of up to [len] bytes from the stream pipe into [buf] at [offset]; negative on
+     * timeout/error. Only for clearing leftovers while the stream is off: between two such reads no
+     * read is waiting, and a streaming camera with a small buffer drops the picture in that gap.
+     */
     fun streamIn(buf: ByteArray, offset: Int, len: Int, timeoutMs: Int): Int
+
+    /**
+     * Starts keeping [count] reads of [size] bytes waiting on the stream pipe all the time
+     * (asynchronous USB requests), so the camera can always send. Returns how many the phone
+     * accepted (0 if it refused reads this big; the caller then tries smaller ones).
+     */
+    fun streamOpen(size: Int, count: Int): Int
+
+    /**
+     * The next finished read, in order, as bytes from position 0 to limit. A read ends when it is
+     * full or at the camera's short (or empty) packet. The buffer stays valid until the next call,
+     * which queues that read again. Null on timeout; throws [U3vException] if the pipe failed.
+     */
+    fun streamNext(timeoutMs: Int): java.nio.ByteBuffer?
+
+    /** Cancels the waiting reads (safe to call any time). */
+    fun streamClose()
 
     /** Clears a halt (stall) on the stream pipe; returns true if the camera accepted it. */
     fun clearStreamHalt(): Boolean

@@ -762,6 +762,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 appendLine("Camera description: ${i.xmlFile} (${i.xmlBytes} bytes)")
             }
             appendLine("Frames received ${s.framesOk}, broken ${s.framesBad}, skipped while unpacking ${s.dropped}, ${"%.1f".format(s.fps)} fps")
+            if (s.readPlan.isNotEmpty()) appendLine("USB reads waiting: ${s.readPlan}")
             s.lastStreamProblem?.let { appendLine("Last stream problem: $it") }
             appendLine("Control transactions ${s.device.transactions}, retries ${s.device.retries}")
             appendLine()

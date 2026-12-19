@@ -53,15 +53,20 @@ class U3vStream(
         const val SIRM_TRANSFER1 = 0x24L
         const val SIRM_TRANSFER2 = 0x28L
         const val SIRM_MAX_TRAILER = 0x2CL
-        /** first size tried for one Android USB read (falls back to smaller ones if refused) */
-        const val FIRST_READ = 256 * 1024
-        const val MIN_READ = 16 * 1024
+        /**
+         * Reads kept waiting on the image pipe: size and count, biggest first (a phone that refuses
+         * big ones gets smaller ones). 8 MB waiting is over half a second of the dart's 141 MB/s.
+         */
+        val READ_PLANS = listOf(256 * 1024 to 32, 128 * 1024 to 48, 64 * 1024 to 64, 16 * 1024 to 128)
+        /** fewer waiting reads than this is not enough to keep up: try a smaller size instead */
+        const val MIN_WAITING = 8
 
         private fun align(v: Long, a: Int): Long = (v + a - 1) / a * a
     }
 
-    /** Size of one Android USB read on the stream pipe; drops if the phone refuses bigger ones. */
-    @Volatile var readBytes = FIRST_READ; private set
+    /** size and number of the reads waiting on the image pipe while streaming ("" when stopped) */
+    @Volatile var readPlan = ""; private set
+    private var reading = false
 
     var layout: StreamLayout? = null; private set
     /** a leader that arrived where a trailer was expected, kept for the next picture */
@@ -132,6 +137,34 @@ class U3vStream(
     fun enable() = dev.writeU32(sirm + SIRM_CONTROL, 1)
 
     /**
+     * Queues many reads on the image pipe and keeps them queued until [stopReading]. Call before the
+     * camera starts sending: from then on a read is always waiting, whatever the app is doing.
+     */
+    fun startReading() {
+        stopReading()
+        stashedLeader = null
+        for ((size, count) in READ_PLANS) {
+            val n = link.streamOpen(size, count)
+            if (n >= MIN_WAITING || (n > 0 && size == READ_PLANS.last().first)) {
+                reading = true
+                readPlan = "$n x ${size / 1024} KB"
+                log("USB reads waiting: $readPlan (${n.toLong() * size / 1024} KB)" + if (n < count) "; the phone took $n of $count" else "")
+                return
+            }
+            link.streamClose()
+            log("The phone refused USB reads of ${size / 1024} KB" + if (n > 0) " after $n" else "")
+        }
+        throw U3vException("The phone would not keep any USB reads waiting for the camera")
+    }
+
+    fun stopReading() {
+        if (!reading) return
+        reading = false
+        readPlan = ""
+        link.streamClose()
+    }
+
+    /**
      * Hands the image buffer of the frame just read to the caller and puts [next] (same size) in
      * its place, so the next read can start at once while the caller unpacks this one.
      */
@@ -151,11 +184,17 @@ class U3vStream(
     private var runSize = -1
     private var runCount = 0
 
-    private fun traceRead(r: Int) {
+    /** notes one finished read in the trace: sizes run-length coded, odd small ones with their bytes */
+    private fun traceChunk(c: ByteBuffer, m: Int, packet: Int) {
         val t = trace ?: return
-        if (r == runSize) { runCount++; return }
+        if (m in 1 until 64 && m % packet != 0) {
+            flushRun(t)
+            t.append(" $m [${hex(c, m)}]")
+            return
+        }
+        if (m == runSize) { runCount++; return }
         flushRun(t)
-        runSize = r; runCount = 1
+        runSize = m; runCount = 1
     }
 
     private fun flushRun(t: StringBuilder) {
@@ -166,35 +205,60 @@ class U3vStream(
     private fun hex(b: ByteArray, n: Int): String =
         (0 until minOf(n, 16)).joinToString("") { "%02X".format(b[it]) } + if (n > 16) "…" else ""
 
+    private fun hex(c: ByteBuffer, n: Int): String =
+        (0 until minOf(n, 16)).joinToString("") { "%02X".format(c.get(it)) } + if (n > 16) "…" else ""
+
+    /** Where a trailer for [m] bytes of read [c] starts (magic, and its size field reaching the end), or -1. */
+    private fun findTrailer(c: ByteBuffer, m: Int): Int {
+        for (p in maxOf(0, m - trailer.size)..(m - 12)) {
+            if (c.getInt(p) == TRAILER_MAGIC && (c.getShort(p + 6).toInt() and 0xFFFF) == m - p) return p
+        }
+        return -1
+    }
+
     /**
      * Reads the next whole frame (blocking up to about [timeoutMs]). Returns null on timeout or a
      * broken frame (counted in [framesBad], reason in [lastProblem]); the caller just tries again.
      * The returned frame's data array is reused by the next call: copy or unpack it first.
+     *
+     * Works on the finished reads of the queue ([startReading]): a read ends when full or at the
+     * camera's short packet, so the leader and the trailer each come as a small read of their own,
+     * unless the image ends on a whole packet: then the trailer finishes the last image read.
      */
     fun readFrame(timeoutMs: Int): RawFrame? {
         val l = layout ?: throw IllegalStateException("stream not configured")
+        if (!reading) throw IllegalStateException("startReading() first")
+        val packet = link.streamMaxPacket.coerceAtLeast(64)
         // 1. leader (skip anything else until one arrives: re-sync after a hiccup)
         val until = System.currentTimeMillis() + timeoutMs
         var n: Int
-        var lb: ByteBuffer
-        while (true) {
+        var skipped = 0L
+        val kept = stashedLeader
+        if (kept != null) {
+            // the previous picture ended with this picture's leader: use it
+            stashedLeader = null
+            n = minOf(kept.size, leader.size)
+            kept.copyInto(leader, 0, 0, n)
+        } else while (true) {
             val left = (until - System.currentTimeMillis()).toInt()
             if (left <= 0) return null
-            val kept = stashedLeader
-            if (kept != null) {
-                // the previous picture's trailer read got this picture's leader instead: use it
-                stashedLeader = null
-                n = minOf(kept.size, leader.size)
-                kept.copyInto(leader, 0, 0, n)
-            } else n = link.streamIn(leader, 0, minOf(leader.size, readBytes), left)
-            if (n < 0) return null
-            lb = ByteBuffer.wrap(leader, 0, n).order(ByteOrder.LITTLE_ENDIAN)
-            if (n >= 12 && lb.getInt(0) == LEADER_MAGIC) break
+            val c = link.streamNext(left) ?: return null
+            c.order(ByteOrder.LITTLE_ENDIAN)
+            val m = c.remaining()
+            if (m >= 12 && c.getInt(0) == LEADER_MAGIC) {
+                n = minOf(m, leader.size)
+                c.get(leader, 0, n)
+                break
+            }
+            skipped += m
         }
+        val lb = ByteBuffer.wrap(leader, 0, n).order(ByteOrder.LITTLE_ENDIAN)
         val blockId = lb.getLong(8)
         val payloadType = if (n >= 20) lb.getShort(18).toInt() and 0xFFFF else 0
-        trace = if (goodTraced < 2 || framesBad < 3) StringBuilder("leader $n B [${hex(leader, n)}]; image reads:") else null
+        trace = if (goodTraced < 2 || framesBad < 3)
+            StringBuilder((if (skipped > 0) "skipped $skipped B; " else "") + "leader $n B [${hex(leader, n)}]; reads:") else null
         runSize = -1; runCount = 0
+        val t0 = System.nanoTime()
         // still read the rest of a non-image block, so the next leader lines up
         val notImage = payloadType != 1 && payloadType != 0x4001
         val ts = if (n >= 28) lb.getLong(20) else 0L
@@ -204,100 +268,48 @@ class U3vStream(
         val ox = if (n >= 44) lb.getInt(40) else 0
         val oy = if (n >= 48) lb.getInt(44) else 0
 
-        // 2. payload. Each of the camera's transfers is read in pieces of at most [readBytes]: one
-        // Android read of 1 MB needs a 1 MB block of kernel memory and fails on phones (the first
-        // real test stopped "after 0 bytes"). A piece shorter than asked that is a whole number of
-        // USB packets means the phone returned less, not that the image ended; a short packet
-        // (not a whole number of packets) or an empty one ends the camera's transfer.
+        // 2. image data, read after read, until the trailer
         var got = 0
-        var trailerSeen = false
-        var trailerLen = 0
-        var ended = false
-        val packet = link.streamMaxPacket.coerceAtLeast(64)
-        val pieces = ArrayList<Int>(l.transferCount + 1)
-        repeat(l.transferCount) { pieces += l.transferBytes }
-        if (l.final1Bytes > 0) pieces += l.final1Bytes
-        transfers@ for (size in pieces) {
-            var inThis = 0
-            var zlpSkipped = false
-            while (inThis < size) {
-                val want = minOf(size - inThis, readBytes, payload.size - got)
-                if (want <= 0) break@transfers
-                val t0 = System.nanoTime()
-                val r = link.streamIn(payload, got, want, 1000)
-                val ms = (System.nanoTime() - t0) / 1_000_000
-                if (r < 0) {
-                    if (ms < 200 && readBytes > MIN_READ) {
-                        // refused at once (no memory for a read this big): retry the same piece smaller
-                        readBytes = maxOf(MIN_READ, readBytes / 4 / packet * packet)
-                        log("The phone refused a ${want / 1024} KB USB read; reading ${readBytes / 1024} KB at a time")
-                        continue
-                    }
-                    return bad("image data stopped after $got bytes (a ${want / 1024} KB read failed after $ms ms)")
+        var tn = 0
+        while (true) {
+            val c = link.streamNext(1000)
+                ?: return bad(if (got < l.payloadBytes) "image data stopped after $got of ${l.payloadBytes} bytes (nothing for 1 s)"
+                              else "no trailer after the image (nothing for 1 s)")
+            c.order(ByteOrder.LITTLE_ENDIAN)
+            val m = c.remaining()
+            traceChunk(c, m, packet)
+            if (m == 0) continue                                    // empty packet closing a transfer
+            // the trailer ends a read with a short packet: alone, or after the last image bytes
+            val tPos = if (m % packet != 0 && m >= 12) findTrailer(c, m) else -1
+            val data = if (tPos >= 0) tPos else m
+            if (data > 0) {
+                if (tPos < 0 && m < packet && m >= 12 && c.getInt(0) == LEADER_MAGIC) {
+                    // the next picture began before this one ended
+                    stashedLeader = ByteArray(minOf(m, leader.size)).also { c.get(it) }
+                    return bad("the next picture's leader came after $got of ${l.payloadBytes} image bytes")
                 }
-                if (r in 12..trailer.size && ByteBuffer.wrap(payload, got, r).order(ByteOrder.LITTLE_ENDIAN).getInt(got) == TRAILER_MAGIC) {
-                    // frame ended early: the trailer came instead of more data
-                    System.arraycopy(payload, got, trailer, 0, r)
-                    trailerSeen = true
-                    trailerLen = r
-                    break@transfers
-                }
-                traceRead(r)
-                if (r == 0 && inThis == 0 && !zlpSkipped) { zlpSkipped = true; continue }   // empty packet closing the last transfer
-                got += r
-                inThis += r
-                if (r == 0 || r % packet != 0) { ended = inThis < size; break }   // short packet: this transfer is over
+                if (got + data > payload.size)
+                    return bad("no trailer after the image ($got of ${l.payloadBytes} image bytes, then $m bytes starting 0x%08X)".format(c.getInt(0)))
+                c.get(payload, got, data)
+                got += data
             }
-            if (ended) break                // the image data ended before the layout said
-        }
-
-        // The trailer can arrive in the same read as the last image bytes: when the image ends on a
-        // whole USB packet and the read asked for more (the final transfer is padded up to the
-        // camera's alignment), the camera's short trailer packet completes that read. Find it at the
-        // end by its magic and its own size field.
-        if (!trailerSeen && got >= 12) {
-            for (pos in maxOf(0, got - trailer.size)..(got - 12)) {
-                if (le32(payload, pos) == TRAILER_MAGIC && le16(payload, pos + 6) == got - pos) {
-                    System.arraycopy(payload, pos, trailer, 0, got - pos)
-                    trailerSeen = true
-                    trailerLen = got - pos
-                    got = pos
-                    break
-                }
-            }
-        }
-
-        // 3. trailer (an empty packet may close the last image transfer first: skip a few)
-        var status = 0
-        var valid = got.toLong()
-        var tn = trailerLen
-        if (!trailerSeen) {
-            var empties = 0
-            while (true) {
-                tn = link.streamIn(trailer, 0, minOf(trailer.size, readBytes), 1000)
-                if (tn == 0 && empties++ < 3) continue
+            if (tPos >= 0) {
+                tn = minOf(m - tPos, trailer.size)
+                c.position(tPos)
+                c.get(trailer, 0, tn)
                 break
             }
         }
-        trace?.let { t -> flushRun(t); t.append("; trailer ${if (trailerSeen) "inside the image data" else "read"} $tn B" + if (tn > 0) " [${hex(trailer, tn)}]" else "") }
-        if (tn < 12 || le32(trailer, 0) != TRAILER_MAGIC) {
-            val then = when {
-                tn < 0 -> "nothing within 1 s"
-                tn == 0 -> "only empty packets"
-                tn >= 12 && le32(trailer, 0) == LEADER_MAGIC -> {
-                    stashedLeader = trailer.copyOf(tn)
-                    "the next picture's leader"
-                }
-                tn >= 4 -> "$tn bytes starting 0x%08X".format(le32(trailer, 0))
-                else -> "$tn bytes"
-            }
-            return bad("no trailer after the image ($got of ${l.payloadBytes} image bytes, then $then)")
-        }
+        val ms = (System.nanoTime() - t0) / 1_000_000
+        trace?.let { t -> flushRun(t); t.append("; trailer $tn B [${hex(trailer, tn)}]; $ms ms") }
+
+        // 3. trailer
         val tb = ByteBuffer.wrap(trailer).order(ByteOrder.LITTLE_ENDIAN)
-        status = tb.getShort(16).toInt() and 0xFFFF
-        if (tn >= 28) valid = tb.getLong(20)
+        val status = if (tn >= 18) tb.getShort(16).toInt() and 0xFFFF else 0
+        val valid = if (tn >= 28) tb.getLong(20) else got.toLong()
+        if (tn < 16) return bad("trailer of only $tn bytes")
         if (tb.getLong(8) != blockId) return bad("trailer belongs to another frame")
-        if (status != 0) return bad("camera flagged the frame: ${U3vDevice.statusName(status)}")
+        if (status != 0) return bad("camera flagged the frame: ${U3vDevice.statusName(status)} ($got of ${l.payloadBytes} image bytes)")
         if (notImage) return bad("payload type 0x%04X is not an image".format(payloadType))
         val expected = w.toLong() * h * bitsPerPixel(pf) / 8
         if (expected > 0 && got < expected) return bad("incomplete frame ($got of $expected bytes)")
@@ -311,13 +323,11 @@ class U3vStream(
         framesBad++
         lastProblem = why
         if (framesBad <= 3) {
+            trace?.let { t -> flushRun(t) }
             log("Broken picture: $why")
             trace?.let { log("  read trace: $it"); traced++ }
         }
         trace = null
         return null
     }
-
-    private fun le32(b: ByteArray, at: Int): Int = ByteBuffer.wrap(b, at, 4).order(ByteOrder.LITTLE_ENDIAN).getInt(at)
-    private fun le16(b: ByteArray, at: Int): Int = (ByteBuffer.wrap(b, at, 2).order(ByteOrder.LITTLE_ENDIAN).getShort(at).toInt()) and 0xFFFF
 }

@@ -6,6 +6,9 @@ import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
+import android.hardware.usb.UsbRequest
+import java.nio.ByteBuffer
+import java.util.concurrent.TimeoutException
 
 /** USB3 Vision interface numbers (class Miscellaneous 0xEF, subclass 0x05) */
 object U3vUsb {
@@ -63,6 +66,78 @@ class AndroidUsbLink(manager: UsbManager, val device: UsbDevice) : UsbLink {
     override fun streamIn(buf: ByteArray, offset: Int, len: Int, timeoutMs: Int): Int =
         conn.bulkTransfer(streamEp, buf, offset, len, timeoutMs.coerceAtLeast(1))
 
+    // ---- queued stream reads: many asynchronous requests always waiting on the image pipe.
+    // A synchronous read leaves the pipe without a waiting read between calls; the dart's buffer
+    // (about 128 KB, under a millisecond of picture) overflowed in those gaps and every picture broke.
+    private val streamLock = Any()
+    private var requests = HashSet<UsbRequest>()
+    private var held: UsbRequest? = null      // handed to the caller, queued again on the next call
+    private var waiting = 0
+
+    override fun streamOpen(size: Int, count: Int): Int = synchronized(streamLock) {
+        closeRequests()
+        var queued = 0
+        while (queued < count) {
+            val r = UsbRequest()
+            if (!r.initialize(conn, streamEp)) { r.close(); break }
+            val b = try { ByteBuffer.allocateDirect(size) } catch (_: OutOfMemoryError) { r.close(); break }
+            r.clientData = b
+            if (!r.queue(b)) { r.close(); break }
+            requests += r
+            queued++
+        }
+        waiting = queued
+        queued
+    }
+
+    override fun streamNext(timeoutMs: Int): ByteBuffer? = synchronized(streamLock) {
+        if (requests.isEmpty()) throw U3vException("The image reads are not running")
+        held?.let { h -> held = null; requeue(h) }
+        var r: UsbRequest
+        do {
+            r = try {
+                conn.requestWait(timeoutMs.coerceAtLeast(1).toLong())
+            } catch (_: TimeoutException) {
+                return null
+            } ?: throw U3vException("The camera's image pipe failed (unplugged?)")
+            val ours = requests.contains(r)
+            if (!ours) r.close()                                // left over from an earlier run
+        } while (!ours)
+        waiting--
+        held = r
+        val b = r.clientData as ByteBuffer
+        b.flip()                                                // position = bytes received → 0..limit
+        b
+    }
+
+    private fun requeue(r: UsbRequest) {
+        val b = r.clientData as ByteBuffer
+        b.clear()
+        if (r.queue(b)) { waiting++; return }
+        requests.remove(r)
+        r.close()
+        if (waiting == 0) throw U3vException("The phone stopped taking USB reads from the camera")
+    }
+
+    override fun streamClose() = synchronized(streamLock) { closeRequests() }
+
+    private fun closeRequests() {
+        if (requests.isEmpty()) return
+        held?.let { requests.remove(it); it.close() }
+        held = null
+        for (r in requests) try { r.cancel() } catch (_: Exception) { }
+        val until = System.currentTimeMillis() + 1000
+        while (waiting > 0 && System.currentTimeMillis() < until) {
+            val r = try { conn.requestWait(100) } catch (_: TimeoutException) { continue } ?: break
+            if (requests.remove(r)) waiting--
+            r.close()
+        }
+        // reads that never came back stay allocated until the connection closes: closing them now
+        // could let the kernel write into freed memory
+        requests = HashSet()
+        waiting = 0
+    }
+
     override fun clearStreamHalt(): Boolean {
         // standard CLEAR_FEATURE(ENDPOINT_HALT) to the stream endpoint
         val r = conn.controlTransfer(0x02, 0x01, 0, streamEp.address, null, 0, 1000)
@@ -79,6 +154,7 @@ class AndroidUsbLink(manager: UsbManager, val device: UsbDevice) : UsbLink {
         }
 
     override fun close() {
+        try { streamClose() } catch (_: Exception) { }
         try { conn.releaseInterface(streamIf) } catch (_: Exception) { }
         try { conn.releaseInterface(ctrlIf) } catch (_: Exception) { }
         conn.close()

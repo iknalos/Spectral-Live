@@ -105,6 +105,8 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
     val framesOk get() = stream.framesOk
     val framesBad get() = stream.framesBad
     val lastStreamProblem get() = stream.lastProblem
+    /** reads kept waiting on the image pipe, e.g. "32 x 256 KB" ("" when not streaming) */
+    val readPlan get() = stream.readPlan
 
     private val latestRef = AtomicReference<Frame?>(null)
     private val pool = ArrayBlockingQueue<ShortArray>(4)
@@ -302,12 +304,13 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         repeat(3) { spare.offer(ByteArray(stream.payloadBytes)) }
         if (has("TLParamsLocked")) try { nodes.setInt("TLParamsLocked", 1) } catch (e: Exception) { log("Lock settings: ${e.message}") }
         stream.enable()
+        // many reads waiting on the image pipe from now on, before the camera sends anything
+        stream.startReading()
         streaming = true
         lastError = null
-        // one thread only reads USB (a read is always waiting, so the camera never has to hold a
-        // picture back); another unpacks. While unpacking took its time between reads, the camera's
-        // small buffer overflowed: only the first picture came through. Both run before the camera
-        // is told to start, so a read is already waiting for the first picture.
+        // one thread only takes finished USB reads and queues them again; another unpacks. The
+        // camera's buffer holds under a millisecond of picture, so reads must always be waiting:
+        // [U3vStream.startReading] keeps dozens queued. Both threads run before the camera starts.
         val r = Thread({ readLoop() }, "camera-usb")
         r.priority = Thread.MAX_PRIORITY
         val t = Thread({ processLoop() }, "camera-unpack")
@@ -322,6 +325,7 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
             streaming = false
             reader?.join(3000); reader = null
             thread?.join(3000); thread = null
+            stream.stopReading()
             stream.disable()
             throw e
         }
@@ -335,6 +339,7 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         reader = null
         thread?.join(3000)
         thread = null
+        stream.stopReading()
         handoff.clear()
         if (dropped > 0) log("$dropped pictures skipped while the phone was still unpacking the one before")
         try { if (has("AcquisitionStop")) nodes.execute("AcquisitionStop") } catch (e: Exception) { log("Stop: ${e.message}") }
