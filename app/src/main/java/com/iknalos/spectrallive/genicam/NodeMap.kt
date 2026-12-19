@@ -192,6 +192,20 @@ internal class GNode(
 ) {
     private val depth = ThreadLocal.withInitial { 0 }
 
+    /**
+     * A node that holds its own <Value> (no pValue) is a variable of the description, not a camera
+     * register: writing it keeps the new value here. The Basler dart's TLParamsLocked points to such
+     * a node, which the app used to refuse as "a constant". Read-only ones (ImposedAccessMode RO) stay constant.
+     */
+    @Volatile private var local: Num? = null
+
+    private fun ownValueNode(): Boolean = pointerTarget("pValue") == null && pointerTarget("pIndex") == null && text("Value") != null
+
+    private fun storeLocal(v: Num) {
+        if (text("ImposedAccessMode") == "RO") throw GenICamException("'$name' is a constant")
+        local = v
+    }
+
     private inline fun <T> deep(block: () -> T): T {
         val d = depth.get()
         if (d > 48) throw GenICamException("'$name' refers to itself (loop in the camera description)")
@@ -330,6 +344,7 @@ internal class GNode(
             "IntConverter" -> converterFrom().toLong()
             "Converter" -> getFloat().roundToLong()
             "Enumeration", "Boolean" -> {
+                local?.let { return@deep it.toLong() }
                 text("Value")?.let { return@deep parseLongText(it) }
                 ptrNode("pValue")?.getInt() ?: throw GenICamException("'$name' has no value")
             }
@@ -341,6 +356,7 @@ internal class GNode(
     }
 
     private fun intValueOf(): Long {
+        local?.let { return it.toLong() }
         text("Value")?.let { if (it.isNotEmpty()) return parseLongText(it) }
         ptrNode("pValue")?.let { return it.getInt() }
         indexedValue()?.let { return it.toLong() }
@@ -374,8 +390,9 @@ internal class GNode(
         when (type) {
             "Integer" -> {
                 val p = ptrNode("pValue") ?: indexedTarget()
-                    ?: throw GenICamException("'$name' is a constant")
-                p.setInt(v)
+                if (p != null) p.setInt(v)
+                else if (ownValueNode()) storeLocal(Num.I(v))
+                else throw GenICamException("'$name' is a constant")
                 for (c in el.children("pValueCopy")) map.node(c.textContent.trim()).setInt(v)
             }
             "IntReg" -> writeRaw(v)
@@ -391,7 +408,12 @@ internal class GNode(
                 target.setInt(converterTo(Num.I(v)).toLong())
             }
             "Converter", "Float", "FloatReg" -> setFloat(v.toDouble())
-            "Enumeration", "Boolean" -> (ptrNode("pValue") ?: throw GenICamException("'$name' is a constant")).setInt(v)
+            "Enumeration", "Boolean" -> {
+                val p = ptrNode("pValue")
+                if (p != null) p.setInt(v)
+                else if (ownValueNode()) storeLocal(Num.I(v))
+                else throw GenICamException("'$name' is a constant")
+            }
             else -> throw GenICamException("'$name' ($type) cannot be set to a number")
         }
     }
@@ -433,6 +455,7 @@ internal class GNode(
     fun getFloat(): Double = deep {
         when (type) {
             "Float" -> {
+                local?.let { return@deep it.toDouble() }
                 text("Value")?.let { if (it.isNotEmpty()) return@deep it.toDouble() }
                 ptrNode("pValue")?.let { return@deep it.getFloat() }
                 indexedValue()?.let { return@deep it.toDouble() }
@@ -457,8 +480,10 @@ internal class GNode(
     fun setFloat(v: Double): Unit = deep {
         when (type) {
             "Float" -> {
-                val p = ptrNode("pValue") ?: indexedTarget() ?: throw GenICamException("'$name' is a constant")
-                p.setFloat(v)
+                val p = ptrNode("pValue") ?: indexedTarget()
+                if (p != null) p.setFloat(v)
+                else if (ownValueNode()) storeLocal(Num.F(v))
+                else throw GenICamException("'$name' is a constant")
                 for (c in el.children("pValueCopy")) map.node(c.textContent.trim()).setFloat(v)
             }
             "FloatReg" -> {

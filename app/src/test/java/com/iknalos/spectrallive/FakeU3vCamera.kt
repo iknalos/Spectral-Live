@@ -29,6 +29,8 @@ class FakeU3vCamera(
     private val capability: Long = (1L shl 8) or 1L,
     /** reads starting at these addresses get no answer at all (the real dart did this at 0x84) */
     private val silentReads: Set<Long> = emptySet(),
+    /** like the real dart: TLParamsLocked points to a description variable (<Value>), not a register */
+    private val dartLock: Boolean = false,
 ) : UsbLink {
 
     companion object {
@@ -58,6 +60,7 @@ class FakeU3vCamera(
         const val R_BLACK = 0x8054L          // float
         const val R_GAMMA = 0x8058L          // float, must stay untouched
 
+        const val PACKET = 1024             // USB 3 bulk packet size
         const val MONO8 = 0x01080001
         const val MONO12 = 0x01100005
         const val MONO12P = 0x010C0047
@@ -195,9 +198,9 @@ class FakeU3vCamera(
         // the description file
         val file = if (zipped) {
             val out = ByteArrayOutputStream()
-            ZipOutputStream(out).use { z -> z.putNextEntry(ZipEntry("Basler_daA2500-14um.xml")); z.write(XML.toByteArray()); z.closeEntry() }
+            ZipOutputStream(out).use { z -> z.putNextEntry(ZipEntry("Basler_daA2500-14um.xml")); z.write(xmlText().toByteArray()); z.closeEntry() }
             out.toByteArray()
-        } else XML.toByteArray()
+        } else xmlText().toByteArray()
         file.copyInto(mem, FILE.toInt())
         bb.putLong(MANIFEST.toInt(), 1)
         val e = (MANIFEST + 8).toInt()
@@ -224,6 +227,11 @@ class FakeU3vCamera(
         bb.putFloat(R_BLACK.toInt(), 0f)
         bb.putFloat(R_GAMMA.toInt(), 0.7f)
     }
+
+    private fun xmlText(): String = if (!dartLock) XML else XML.replace(
+        "<Integer Name=\"TLParamsLocked\"><pValue>TLLockReg</pValue><Min>0</Min><Max>1</Max></Integer>",
+        "<Integer Name=\"TLParamsLocked\"><pValue>nAF13</pValue><Min>0</Min><Max>1</Max></Integer>" +
+            "<Integer Name=\"nAF13\"><Value>0</Value></Integer>").also { require(it != XML) }
 
     fun u32(a: Long) = bb.getInt(a.toInt()).toLong() and 0xFFFFFFFFL
     private fun siEnabled() = u32(SIRM + 4) and 1L == 1L
@@ -303,10 +311,10 @@ class FakeU3vCamera(
             R_WMAX, R_HMAX -> return 0x8004
             R_EXPRAW -> if (u32(R_EXPAUTO) != 0L) return 0x8006
             R_GAIN -> if (u32(R_GAINAUTO) != 0L) return 0x8006
-            R_ACQSTART -> { if (v == 1L) { acquiring = true; stream.clear() }; return 0 }
+            R_ACQSTART -> { if (v == 1L) { acquiring = true; stream.clear(); streamPos = 0 }; return 0 }
             R_ACQSTOP -> { if (v == 1L) acquiring = false; return 0 }
             SIRM + 0x18, SIRM + 0x1C, SIRM + 0x20, SIRM + 0x24, SIRM + 0x28, SIRM + 0x2C -> if (siEnabled()) return 0x800F
-            SIRM + 0x04 -> if (v and 1L == 0L) stream.clear()
+            SIRM + 0x04 -> if (v and 1L == 0L) { stream.clear(); streamPos = 0 }
         }
         if (addr == R_WIDTH && (v > sensorWidth || v % 8 != 0L)) return 0x8002
         data.copyInto(mem, addr.toInt())
@@ -386,18 +394,46 @@ class FakeU3vCamera(
     override fun streamIn(buf: ByteArray, offset: Int, len: Int, timeoutMs: Int): Int {
         if (closed) return -1
         if (!(siEnabled() && acquiring)) { Thread.sleep(minOf(timeoutMs, 5).toLong()); return -1 }
+        // Real USB bulk behaviour: a request takes whole 1024-byte packets from the camera's data and
+        // may end inside one of the camera's transfers (the rest waits for the next request); a short
+        // last packet ends the request; a request that is not a whole number of packets and is
+        // smaller than what is coming gets "babble" (an error).
         if (stream.isEmpty()) queueFrame()
-        val c = stream.pollFirst() ?: return -1
-        val maxLeader = u32(SIRM + 0x18).toInt()
-        val maxTrailer = u32(SIRM + 0x2C).toInt()
-        val magic = if (c.size >= 4) ByteBuffer.wrap(c).order(ByteOrder.LITTLE_ENDIAN).getInt(0) else 0
-        if (magic == 0x4C563355 && c.size > maxLeader) streamErrors += "leader ${c.size} > max leader $maxLeader"
-        if (magic == 0x54563355 && c.size > maxTrailer) streamErrors += "trailer ${c.size} > max trailer $maxTrailer"
-        if (c.size > len) { streamErrors += "babble: ${c.size}-byte transfer into a $len-byte request"; return -1 }
-        c.copyInto(buf, offset)
+        var n = 0
+        while (n < len) {
+            val c = stream.peekFirst() ?: break
+            if (streamPos == 0) {
+                val maxLeader = u32(SIRM + 0x18).toInt()
+                val maxTrailer = u32(SIRM + 0x2C).toInt()
+                val magic = if (c.size >= 4) ByteBuffer.wrap(c).order(ByteOrder.LITTLE_ENDIAN).getInt(0) else 0
+                if (magic == 0x4C563355 && c.size > maxLeader) streamErrors += "leader ${c.size} > max leader $maxLeader"
+                if (magic == 0x54563355 && c.size > maxTrailer) streamErrors += "trailer ${c.size} > max trailer $maxTrailer"
+            }
+            val avail = c.size - streamPos
+            val room = len - n
+            if (avail > room && room % PACKET != 0) {
+                streamErrors += "babble: $avail bytes coming into a $room-byte request"
+                stream.pollFirst(); streamPos = 0
+                return -1
+            }
+            val take = minOf(avail, room)
+            System.arraycopy(c, streamPos, buf, offset + n, take)
+            n += take
+            streamPos += take
+            reads++
+            if (streamPos == c.size) {
+                stream.pollFirst(); streamPos = 0
+                if (c.size % PACKET != 0) break          // short packet: the request ends here
+            }
+        }
         Thread.sleep(0, 200_000)
-        return c.size
+        return if (n == 0) -1 else n
     }
+
+    /** position inside the first queued stream transfer (partly read by an earlier request) */
+    private var streamPos = 0
+    /** stream pieces handed out, for tests */
+    var reads = 0L; private set
 
     override fun clearStreamHalt() = true
     override val streamMaxPacket = 1024

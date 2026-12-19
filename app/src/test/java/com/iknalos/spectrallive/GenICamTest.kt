@@ -102,4 +102,24 @@ class GenICamTest {
         assertTrue(n.describe("Loop").startsWith("(error"))
         assertEquals("(not on this camera)", n.describe("Nope"))
     }
+
+    @Test
+    fun ownValueNodesAreVariables() {
+        val x = """<?xml version="1.0"?>
+<RegisterDescription ModelName="T" VendorName="V">
+  <Integer Name="TLParamsLocked"><pValue>nAF13</pValue><Min>0</Min><Max>1</Max></Integer>
+  <Integer Name="nAF13"><Value>0</Value></Integer>
+  <Integer Name="Fixed"><Value>7</Value><ImposedAccessMode>RO</ImposedAccessMode></Integer>
+  <Float Name="F"><Value>1.5</Value></Float>
+</RegisterDescription>"""
+        val n = NodeMap(x.toByteArray(), Mem())
+        assertEquals(0L, n.getInt("TLParamsLocked"))
+        n.setInt("TLParamsLocked", 1)
+        assertEquals(1L, n.getInt("TLParamsLocked"))
+        assertEquals(1L, n.getInt("nAF13"))
+        n.setFloat("F", 2.25)
+        assertEquals(2.25, n.getFloat("F"), 0.0)
+        try { n.setInt("Fixed", 8); fail("a read-only value must stay constant") } catch (_: GenICamException) { }
+        assertEquals(7L, n.getInt("Fixed"))
+    }
 }

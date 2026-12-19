@@ -2,6 +2,7 @@ package com.iknalos.spectrallive
 
 import com.iknalos.spectrallive.camera.CameraSession
 import com.iknalos.spectrallive.camera.Frame
+import com.iknalos.spectrallive.usb.UsbLink
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -175,6 +176,74 @@ class CameraSessionTest {
             s.stop()
         }
         assertTrue("stream errors: ${cam.streamErrors}", cam.streamErrors.isEmpty())
+    }
+
+    /** A phone whose USB reads fail at once above [limit] bytes (no kernel memory for them). */
+    private class RefusesBigReads(val cam: FakeU3vCamera, val limit: Int) : UsbLink by cam {
+        var refused = 0
+        override fun streamIn(buf: ByteArray, offset: Int, len: Int, timeoutMs: Int): Int =
+            if (len > limit) { refused++; -1 } else cam.streamIn(buf, offset, len, timeoutMs)
+    }
+
+    /** A phone that quietly returns at most [cap] bytes per read, whatever was asked. */
+    private class ReturnsLess(val cam: FakeU3vCamera, val cap: Int) : UsbLink by cam {
+        override fun streamIn(buf: ByteArray, offset: Int, len: Int, timeoutMs: Int): Int =
+            cam.streamIn(buf, offset, minOf(len, cap), timeoutMs)
+    }
+
+    private fun streamsWith(link: UsbLink, cam: FakeU3vCamera, log: MutableList<String> = ArrayList()) {
+        val s = CameraSession(link) { log += it }
+        s.open()
+        s.configure(18000.0, null)
+        s.start()
+        try {
+            repeat(2) {
+                val f = waitFrame(s, ms = 10_000)
+                check(f, cam)
+                f.release()
+            }
+        } finally {
+            s.stop()
+        }
+        assertTrue("stream errors: ${cam.streamErrors}", cam.streamErrors.isEmpty())
+    }
+
+    @Test
+    fun phoneThatRefusesBigReadsStillGetsFrames() {
+        // 1024 x 1100 x 2 bytes: camera transfers of 1 MiB, read in pieces the phone accepts
+        val cam = FakeU3vCamera(sensorWidth = 1024, sensorHeight = 1100)
+        val link = RefusesBigReads(cam, 64 * 1024)
+        val log = ArrayList<String>()
+        streamsWith(link, cam, log)
+        assertTrue("never refused", link.refused > 0)
+        assertTrue(log.toString(), log.any { "reading 64 KB at a time" in it })
+    }
+
+    @Test
+    fun phoneThatReturnsLessThanAskedStillGetsFrames() {
+        val cam = FakeU3vCamera(sensorWidth = 1024, sensorHeight = 1100)
+        streamsWith(ReturnsLess(cam, 16 * 1024), cam)
+    }
+
+    @Test
+    fun dartLockFlagIsADescriptionVariable() {
+        // the dart's TLParamsLocked points to an Integer with its own <Value> ("nAF13"): writable
+        val cam = FakeU3vCamera(dartLock = true)
+        val s = CameraSession(cam) { }
+        s.open()
+        val st = s.configure(18000.0, null)
+        assertTrue("problems: ${st.problems}", st.problems.isEmpty())
+        assertEquals(FakeU3vCamera.MONO12, cam.pixelFormat)
+        s.start()
+        try {
+            assertEquals(1L, s.nodes.getInt("TLParamsLocked"))
+            assertFalse("Width must be locked while streaming", s.nodes.isWritable("Width"))
+            waitFrame(s).release()
+        } finally {
+            s.stop()
+        }
+        assertEquals(0L, s.nodes.getInt("TLParamsLocked"))
+        assertTrue(s.nodes.isWritable("Width"))
     }
 
     @Test

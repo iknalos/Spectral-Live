@@ -53,9 +53,15 @@ class U3vStream(
         const val SIRM_TRANSFER1 = 0x24L
         const val SIRM_TRANSFER2 = 0x28L
         const val SIRM_MAX_TRAILER = 0x2CL
+        /** first size tried for one Android USB read (falls back to smaller ones if refused) */
+        const val FIRST_READ = 256 * 1024
+        const val MIN_READ = 16 * 1024
 
         private fun align(v: Long, a: Int): Long = (v + a - 1) / a * a
     }
+
+    /** Size of one Android USB read on the stream pipe; drops if the phone refuses bigger ones. */
+    @Volatile var readBytes = FIRST_READ; private set
 
     var layout: StreamLayout? = null; private set
     private var payload = ByteArray(0)
@@ -131,7 +137,7 @@ class U3vStream(
         while (true) {
             val left = (until - System.currentTimeMillis()).toInt()
             if (left <= 0) return null
-            n = link.streamIn(leader, 0, leader.size, left)
+            n = link.streamIn(leader, 0, minOf(leader.size, readBytes), left)
             if (n < 0) return null
             lb = ByteBuffer.wrap(leader, 0, n).order(ByteOrder.LITTLE_ENDIAN)
             if (n >= 12 && lb.getInt(0) == LEADER_MAGIC) break
@@ -147,29 +153,54 @@ class U3vStream(
         val ox = if (n >= 44) lb.getInt(40) else 0
         val oy = if (n >= 48) lb.getInt(44) else 0
 
-        // 2. payload
+        // 2. payload. Each of the camera's transfers is read in pieces of at most [readBytes]: one
+        // Android read of 1 MB needs a 1 MB block of kernel memory and fails on phones (the first
+        // real test stopped "after 0 bytes"). A piece shorter than asked that is a whole number of
+        // USB packets means the phone returned less, not that the image ended; a short packet
+        // (not a whole number of packets) or an empty one ends the camera's transfer.
         var got = 0
         var trailerSeen = false
+        var ended = false
+        val packet = link.streamMaxPacket.coerceAtLeast(64)
         val pieces = ArrayList<Int>(l.transferCount + 1)
         repeat(l.transferCount) { pieces += l.transferBytes }
         if (l.final1Bytes > 0) pieces += l.final1Bytes
-        for (size in pieces) {
-            val r = link.streamIn(payload, got, size, 1000)
-            if (r < 0) return bad("image data stopped after $got bytes")
-            if (r in 12..trailer.size && ByteBuffer.wrap(payload, got, r).order(ByteOrder.LITTLE_ENDIAN).getInt(got) == TRAILER_MAGIC) {
-                // frame ended early: the trailer came instead of more data
-                System.arraycopy(payload, got, trailer, 0, r)
-                trailerSeen = true
-                break
+        transfers@ for (size in pieces) {
+            var inThis = 0
+            var zlpSkipped = false
+            while (inThis < size) {
+                val want = minOf(size - inThis, readBytes, payload.size - got)
+                if (want <= 0) break@transfers
+                val t0 = System.nanoTime()
+                val r = link.streamIn(payload, got, want, 1000)
+                val ms = (System.nanoTime() - t0) / 1_000_000
+                if (r < 0) {
+                    if (ms < 200 && readBytes > MIN_READ) {
+                        // refused at once (no memory for a read this big): retry the same piece smaller
+                        readBytes = maxOf(MIN_READ, readBytes / 4 / packet * packet)
+                        log("The phone refused a ${want / 1024} KB USB read; reading ${readBytes / 1024} KB at a time")
+                        continue
+                    }
+                    return bad("image data stopped after $got bytes (a ${want / 1024} KB read failed after $ms ms)")
+                }
+                if (r in 12..trailer.size && ByteBuffer.wrap(payload, got, r).order(ByteOrder.LITTLE_ENDIAN).getInt(got) == TRAILER_MAGIC) {
+                    // frame ended early: the trailer came instead of more data
+                    System.arraycopy(payload, got, trailer, 0, r)
+                    trailerSeen = true
+                    break@transfers
+                }
+                if (r == 0 && inThis == 0 && !zlpSkipped) { zlpSkipped = true; continue }   // empty packet closing the last transfer
+                got += r
+                inThis += r
+                if (r == 0 || r % packet != 0) { ended = inThis < size; break }   // short packet: this transfer is over
             }
-            got += r
-            if (r < size) break        // short transfer = end of the image data
+            if (ended) break                // the image data ended before the layout said
         }
 
         // 3. trailer
         var status = 0
         var valid = got.toLong()
-        val tn = if (trailerSeen) trailer.size else link.streamIn(trailer, 0, trailer.size, 1000)
+        val tn = if (trailerSeen) trailer.size else link.streamIn(trailer, 0, minOf(trailer.size, readBytes), 1000)
         if (tn >= 12) {
             val tb = ByteBuffer.wrap(trailer).order(ByteOrder.LITTLE_ENDIAN)
             if (tb.getInt(0) == TRAILER_MAGIC) {
