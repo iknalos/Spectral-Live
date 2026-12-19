@@ -757,8 +757,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         if (s != null) {
             appendLine("USB: ${s.usbSpeed ?: "?"}")
             s.info?.let { i ->
-                appendLine("Camera: ${i.manufacturer} ${i.model} (${i.family}), serial ${i.serial}, version ${i.deviceVersion}")
-                appendLine("GenCP ${i.genCpVersion}, U3V ${i.u3vVersion}, max command ${i.maxCommandBytes} B, max reply ${i.maxAckBytes} B, stream channels ${i.streamChannels}")
+                appendLine("Camera: ${i.manufacturer} ${i.model}${if (i.family.isNotEmpty()) " (${i.family})" else ""}, serial ${i.serial}, version ${i.deviceVersion}")
+                appendLine("GenCP ${i.genCpVersion}, U3V ${i.u3vVersion}, max command ${i.maxCommandBytes} B, max reply ${i.maxAckBytes} B, stream channels ${i.streamChannels}, capability 0x%X".format(i.capability))
                 appendLine("Camera description: ${i.xmlFile} (${i.xmlBytes} bytes)")
             }
             appendLine("Frames received ${s.framesOk}, broken ${s.framesBad}, ${"%.1f".format(s.fps)} fps")

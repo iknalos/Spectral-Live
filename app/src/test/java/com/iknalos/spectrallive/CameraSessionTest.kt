@@ -38,12 +38,47 @@ class CameraSessionTest {
         val info = s.info!!
         assertEquals("Basler", info.manufacturer)
         assertEquals("daA2500-14um", info.model)
+        assertEquals("dart", info.family)          // capability bit 8 set: the family name is read
         assertEquals("40012345", info.serial)
         assertEquals("1.0", info.u3vVersion)
         assertEquals(1024, info.maxAckBytes)
         assertEquals("Basler_daA2500-14um.xml", info.xmlFile)
         assertTrue(s.nodes.has("ExposureTime"))
         assertEquals("daA2500-14um", s.nodes.getString("DeviceModelName"))
+        assertTrue("refusals: ${cam.refusals}", cam.refusals.isEmpty())
+    }
+
+    @Test
+    fun cameraWithoutFamilyNameIsNeverAskedForIt() {
+        // the real dart: no family name in its capability, and no answer at all if asked for one
+        val cam = FakeU3vCamera(capability = 0L, silentReads = setOf(0x84L, 0x184L))
+        val log = ArrayList<String>()
+        val s = CameraSession(cam) { log += it }
+        s.open()
+        val info = s.info!!
+        assertEquals("daA2500-14um", info.model)
+        assertEquals("", info.family)
+        assertEquals("", info.userName)
+        assertEquals("40012345", info.serial)
+        assertEquals(0L, info.capability)
+        assertTrue("asked for an optional name it does not have: ${cam.unanswered}", cam.unanswered.isEmpty())
+        assertTrue(log.toString(), log.any { "family name no" in it })
+        assertTrue(s.nodes.has("ExposureTime"))
+    }
+
+    @Test
+    fun nameTheCameraNeverAnswersIsSkipped() {
+        // a camera that claims a family name but never answers its register still connects
+        val cam = FakeU3vCamera(silentReads = setOf(0x84L))
+        val log = ArrayList<String>()
+        val s = CameraSession(cam) { log += it }
+        s.open()
+        val info = s.info!!
+        assertEquals("", info.family)
+        assertEquals("40012345", info.serial)
+        assertEquals(3, cam.unanswered.size)
+        assertTrue(log.toString(), log.any { "did not give its family name" in it })
+        assertTrue(s.nodes.has("ExposureTime"))
         assertTrue("refusals: ${cam.refusals}", cam.refusals.isEmpty())
     }
 

@@ -25,6 +25,10 @@ class FakeU3vCamera(
     private val zipped: Boolean = true,
     /** answer the first read of the XML file with a PENDING_ACK first */
     private val pendingOnFile: Boolean = true,
+    /** ABRM Device Capability: bit 0 user defined name, bit 8 family name */
+    private val capability: Long = (1L shl 8) or 1L,
+    /** reads starting at these addresses get no answer at all (the real dart did this at 0x84) */
+    private val silentReads: Set<Long> = emptySet(),
 ) : UsbLink {
 
     companion object {
@@ -163,6 +167,8 @@ class FakeU3vCamera(
     var frameNo = 0L; private set
     val refusals = ArrayList<String>()
     val streamErrors = ArrayList<String>()
+    /** every read the camera left unanswered (an address from [silentReads]) */
+    val unanswered = ArrayList<Long>()
     var writes = 0
     var closed = false; private set
 
@@ -176,6 +182,7 @@ class FakeU3vCamera(
         str(0x104, "test camera")
         str(0x144, "40012345")
         str(0x184, "")
+        bb.putLong(0x1C4, capability)                       // device capability
         bb.putInt(0x1CC, 200)                               // max response ms
         bb.putLong(0x1D0, MANIFEST)
         bb.putLong(0x1D8, SBRM)
@@ -256,6 +263,7 @@ class FakeU3vCamera(
                 val addr = b.long
                 b.short
                 val count = b.short.toInt() and 0xFFFF
+                if (addr in silentReads) { unanswered += addr; return len }
                 if (12 + count > maxAck) { refusals += "read of $count bytes > max answer"; ack(0x8002, 0x0801, id, ByteArray(0)); return len }
                 if (addr < 0 || addr + count > mem.size) { refusals += "read outside memory 0x%X".format(addr); ack(0x8003, 0x0801, id, ByteArray(0)); return len }
                 if (pendingOnFile && !pendingSent && addr == FILE) {

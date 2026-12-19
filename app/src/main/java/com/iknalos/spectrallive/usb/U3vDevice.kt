@@ -28,6 +28,8 @@ data class DeviceInfo(
     val manifestAddress: Long,
     val xmlFile: String,
     val xmlBytes: Int,
+    /** ABRM Device Capability flags (bit 0 user defined name, bit 8 family name, ...) */
+    val capability: Long = 0L,
 )
 
 /**
@@ -56,7 +58,14 @@ class U3vDevice(private val link: UsbLink, private val log: (String) -> Unit = {
         const val ABRM_MANUFACTURER_INFO = 0x0104L
         const val ABRM_SERIAL = 0x0144L
         const val ABRM_USER_NAME = 0x0184L
+        const val ABRM_DEVICE_CAPABILITY = 0x01C4L
         const val ABRM_MAX_RESPONSE_MS = 0x01CCL
+
+        // Device Capability bits (bit 0 = least significant). Family Name and User Defined Name are
+        // optional registers: read them only when the camera says it has them. (The Basler dart did
+        // not answer a read of the family name at all, so the first real connection failed there.)
+        const val CAP_USER_NAME = 0
+        const val CAP_FAMILY_NAME = 8
         const val ABRM_MANIFEST_ADDRESS = 0x01D0L
         const val ABRM_SBRM_ADDRESS = 0x01D8L
 
@@ -145,18 +154,23 @@ class U3vDevice(private val link: UsbLink, private val log: (String) -> Unit = {
                 val cmd = b.short.toInt() and 0xFFFF
                 val len = b.short.toInt() and 0xFFFF
                 val ackId = b.short.toInt() and 0xFFFF
-                if (magic != MAGIC_CMD) { lastError = "bad answer"; continue }
+                if (magic != MAGIC_CMD) { lastError = "bad answer ($n bytes, prefix 0x%08X)".format(magic); continue }
                 if (cmd == PENDING_ACK) {
                     // the camera needs longer: SCD = reserved(2) + timeout ms(2)
                     val extra = if (len >= 4 && n >= HEADER + 4) (ByteBuffer.wrap(ack, HEADER + 2, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF) else 1000
                     deadline = System.currentTimeMillis() + extra + 100
                     continue
                 }
-                if (ackId != id || cmd != expectAck) continue          // stale answer from an earlier try
+                if (ackId != id || cmd != expectAck) {                 // stale answer from an earlier try
+                    lastError = "only an answer to another request (id $ackId, command 0x%04X, status %s)"
+                        .format(cmd, if (status == 0) "ok" else statusName(status))
+                    continue
+                }
                 if (status != 0) throw U3vException("Camera refused ${what()}: ${statusName(status)}")
                 if (n < HEADER + len) throw U3vException("Camera answer cut short for ${what()} ($n of ${HEADER + len} bytes)")
                 return ack.copyOfRange(HEADER, HEADER + len)
             }
+            log("Try ${attempt + 1} of 3, ${what()}: $lastError")
         }
         throw U3vException("Camera did not answer ${what()}: $lastError")
     }
@@ -201,6 +215,14 @@ class U3vDevice(private val link: UsbLink, private val log: (String) -> Unit = {
         return String(b, 0, end, Charsets.US_ASCII).trim()
     }
 
+    /** A name the app only shows: if the camera will not give it, carry on without it. */
+    private fun optionalText(address: Long, name: String): String = try {
+        readText(address)
+    } catch (e: U3vException) {
+        log("Camera did not give its $name, carrying on without it (${e.message})")
+        ""
+    }
+
     private fun version(v: Long) = "${(v shr 16) and 0xFFFF}.${v and 0xFFFF}"
 
     // ------------------------------------------------------------------ bootstrap + XML
@@ -211,6 +233,17 @@ class U3vDevice(private val link: UsbLink, private val log: (String) -> Unit = {
         val model = readText(ABRM_MODEL)
         log("Camera: $manufacturer $model")
         responseMs = readU32(ABRM_MAX_RESPONSE_MS).toInt().coerceIn(100, 10_000)
+        // the names come before the big description read, each only if the camera has it
+        val capability = readU64(ABRM_DEVICE_CAPABILITY)
+        fun has(bit: Int) = (capability shr bit) and 1L == 1L
+        log("Device capability 0x%016X (family name %s, user name %s)".format(capability,
+            if (has(CAP_FAMILY_NAME)) "yes" else "no", if (has(CAP_USER_NAME)) "yes" else "no"))
+        val family = if (has(CAP_FAMILY_NAME)) optionalText(ABRM_FAMILY, "family name") else ""
+        val deviceVersion = optionalText(ABRM_DEVICE_VERSION, "device version")
+        val manufacturerInfo = optionalText(ABRM_MANUFACTURER_INFO, "manufacturer info")
+        val serial = optionalText(ABRM_SERIAL, "serial number")
+        val userName = if (has(CAP_USER_NAME)) optionalText(ABRM_USER_NAME, "user name") else ""
+        val genCp = version(readU32(ABRM_GENCP_VERSION))
         sbrmAddress = readU64(ABRM_SBRM_ADDRESS)
         val cmdMax = readU32(sbrmAddress + SBRM_MAX_CMD).toInt()
         val ackMax = readU32(sbrmAddress + SBRM_MAX_ACK).toInt()
@@ -226,12 +259,12 @@ class U3vDevice(private val link: UsbLink, private val log: (String) -> Unit = {
         info = DeviceInfo(
             manufacturer = manufacturer,
             model = model,
-            family = readText(ABRM_FAMILY),
-            deviceVersion = readText(ABRM_DEVICE_VERSION),
-            manufacturerInfo = readText(ABRM_MANUFACTURER_INFO),
-            serial = readText(ABRM_SERIAL),
-            userName = readText(ABRM_USER_NAME),
-            genCpVersion = version(readU32(ABRM_GENCP_VERSION)),
+            family = family,
+            deviceVersion = deviceVersion,
+            manufacturerInfo = manufacturerInfo,
+            serial = serial,
+            userName = userName,
+            genCpVersion = genCp,
             u3vVersion = version(readU32(sbrmAddress + SBRM_U3V_VERSION)),
             maxCommandBytes = maxCmd,
             maxAckBytes = maxAck,
@@ -240,6 +273,7 @@ class U3vDevice(private val link: UsbLink, private val log: (String) -> Unit = {
             manifestAddress = manifest,
             xmlFile = fileName,
             xmlBytes = xml.size,
+            capability = capability,
         )
         if (channels < 1 || sirmAddress == 0L) throw U3vException("The camera reports no image stream")
         return xml
