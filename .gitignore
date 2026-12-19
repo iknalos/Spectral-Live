@@ -1,0 +1,21 @@
+*.iml
+.gradle/
+local.properties
+.idea/
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+# the release signing key lives in the SIGNING_KEYSTORE_B64 Actions secret, never in git
+*.p12
+*.jks
+*.keystore
+# models and pictures are the user's data: never in this public repo
+exported_models/
+*.joblib
+*.tiff
+*.tif
+# python exporter caches
+__pycache__/
+*.pyc

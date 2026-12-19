@@ -1,0 +1,194 @@
+package com.iknalos.spectrallive.usb
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/** One image as it came over USB, before unpacking. */
+class RawFrame(
+    val blockId: Long,
+    val pixelFormat: Int,
+    val width: Int,
+    val height: Int,
+    val offsetX: Int,
+    val offsetY: Int,
+    val timestamp: Long,
+    val data: ByteArray,
+    val validBytes: Int,
+    val status: Int,
+)
+
+/** How the image stream is cut into USB transfers (written to the camera's SIRM registers). */
+data class StreamLayout(
+    val payloadBytes: Long,
+    val leaderBytes: Int,
+    val trailerBytes: Int,
+    val transferBytes: Int,
+    val transferCount: Int,
+    val final1Bytes: Int,
+    val final2Bytes: Int,
+    val alignment: Int,
+)
+
+/**
+ * USB3 Vision streaming: configures the stream interface registers (SIRM) and reads frames as
+ * leader → payload transfers → trailer, the way the standard lays them out.
+ */
+class U3vStream(
+    private val dev: U3vDevice,
+    private val link: UsbLink,
+    private val log: (String) -> Unit = {},
+    private val maxTransfer: Int = 1 shl 20,
+) {
+    companion object {
+        const val LEADER_MAGIC = 0x4C563355     // "U3VL"
+        const val TRAILER_MAGIC = 0x54563355    // "U3VT"
+        const val SIRM_INFO = 0x00L
+        const val SIRM_CONTROL = 0x04L
+        const val SIRM_REQ_PAYLOAD = 0x08L
+        const val SIRM_REQ_LEADER = 0x10L
+        const val SIRM_REQ_TRAILER = 0x14L
+        const val SIRM_MAX_LEADER = 0x18L
+        const val SIRM_PAYLOAD_SIZE = 0x1CL
+        const val SIRM_PAYLOAD_COUNT = 0x20L
+        const val SIRM_TRANSFER1 = 0x24L
+        const val SIRM_TRANSFER2 = 0x28L
+        const val SIRM_MAX_TRAILER = 0x2CL
+
+        private fun align(v: Long, a: Int): Long = (v + a - 1) / a * a
+    }
+
+    var layout: StreamLayout? = null; private set
+    private var payload = ByteArray(0)
+    private var leader = ByteArray(0)
+    private var trailer = ByteArray(0)
+
+    @Volatile var framesOk = 0L; private set
+    @Volatile var framesBad = 0L; private set
+    @Volatile var lastProblem: String? = null; private set
+
+    private val sirm get() = dev.sirmAddress
+
+    /** Stream off (safe to call any time). */
+    fun disable() {
+        try { dev.writeU32(sirm + SIRM_CONTROL, 0) } catch (e: Exception) { log("Stream off: ${e.message}") }
+    }
+
+    /** Reads whatever the camera still has queued from an earlier run, so the next frame starts clean. */
+    fun drain() {
+        val buf = ByteArray(64 * 1024)
+        var total = 0
+        val until = System.currentTimeMillis() + 1500
+        while (System.currentTimeMillis() < until) {
+            val n = link.streamIn(buf, 0, buf.size, 30)
+            if (n <= 0) break
+            total += n
+        }
+        if (total > 0) log("Discarded $total bytes left over in the camera")
+    }
+
+    /** Call after the image format is final (pixel format, size): sizes come from the camera. */
+    fun configure(): StreamLayout {
+        val info = dev.readU32(sirm + SIRM_INFO)
+        val alignment = (1 shl ((info ushr 24) and 0xFF).toInt()).coerceIn(1, 1 shl 16)
+        val reqPayload = dev.readU64(sirm + SIRM_REQ_PAYLOAD)
+        val reqLeader = dev.readU32(sirm + SIRM_REQ_LEADER)
+        val reqTrailer = dev.readU32(sirm + SIRM_REQ_TRAILER)
+        if (reqPayload < 1) throw U3vException("The camera reports no image size")
+        val maxT = (maxTransfer / alignment * alignment).coerceAtLeast(alignment)
+        val leaderB = (if (reqLeader < 1) maxT.toLong() else align(reqLeader, alignment)).toInt()
+        val trailerB = (if (reqTrailer < 1) maxT.toLong() else align(reqTrailer, alignment)).toInt()
+        val tSize = minOf(reqPayload, maxT.toLong()).toInt()
+        val tCount = (reqPayload / tSize).toInt()
+        val final1 = align(reqPayload % tSize, alignment).toInt()
+        val l = StreamLayout(reqPayload, leaderB, trailerB, tSize, tCount, final1, 0, alignment)
+        dev.writeU32(sirm + SIRM_MAX_LEADER, leaderB.toLong())
+        dev.writeU32(sirm + SIRM_MAX_TRAILER, trailerB.toLong())
+        dev.writeU32(sirm + SIRM_PAYLOAD_SIZE, tSize.toLong())
+        dev.writeU32(sirm + SIRM_PAYLOAD_COUNT, tCount.toLong())
+        dev.writeU32(sirm + SIRM_TRANSFER1, final1.toLong())
+        dev.writeU32(sirm + SIRM_TRANSFER2, 0)
+        log("Stream: ${reqPayload / 1024} KB per frame = $tCount x ${tSize / 1024} KB + $final1 B; leader $leaderB B, trailer $trailerB B")
+        payload = ByteArray((tSize.toLong() * tCount + final1).toInt().coerceAtLeast(reqPayload.toInt()))
+        leader = ByteArray(leaderB)
+        trailer = ByteArray(trailerB)
+        layout = l
+        return l
+    }
+
+    fun enable() = dev.writeU32(sirm + SIRM_CONTROL, 1)
+
+    /**
+     * Reads the next whole frame (blocking up to about [timeoutMs]). Returns null on timeout or a
+     * broken frame (counted in [framesBad], reason in [lastProblem]); the caller just tries again.
+     * The returned frame's data array is reused by the next call: copy or unpack it first.
+     */
+    fun readFrame(timeoutMs: Int): RawFrame? {
+        val l = layout ?: throw IllegalStateException("stream not configured")
+        // 1. leader (skip anything else until one arrives: re-sync after a hiccup)
+        val until = System.currentTimeMillis() + timeoutMs
+        var n: Int
+        var lb: ByteBuffer
+        while (true) {
+            val left = (until - System.currentTimeMillis()).toInt()
+            if (left <= 0) return null
+            n = link.streamIn(leader, 0, leader.size, left)
+            if (n < 0) return null
+            lb = ByteBuffer.wrap(leader, 0, n).order(ByteOrder.LITTLE_ENDIAN)
+            if (n >= 12 && lb.getInt(0) == LEADER_MAGIC) break
+        }
+        val blockId = lb.getLong(8)
+        val payloadType = if (n >= 20) lb.getShort(18).toInt() and 0xFFFF else 0
+        // still read the rest of a non-image block, so the next leader lines up
+        val notImage = payloadType != 1 && payloadType != 0x4001
+        val ts = if (n >= 28) lb.getLong(20) else 0L
+        val pf = if (n >= 32) lb.getInt(28) else 0
+        val w = if (n >= 36) lb.getInt(32) else 0
+        val h = if (n >= 40) lb.getInt(36) else 0
+        val ox = if (n >= 44) lb.getInt(40) else 0
+        val oy = if (n >= 48) lb.getInt(44) else 0
+
+        // 2. payload
+        var got = 0
+        var trailerSeen = false
+        val pieces = ArrayList<Int>(l.transferCount + 1)
+        repeat(l.transferCount) { pieces += l.transferBytes }
+        if (l.final1Bytes > 0) pieces += l.final1Bytes
+        for (size in pieces) {
+            val r = link.streamIn(payload, got, size, 1000)
+            if (r < 0) return bad("image data stopped after $got bytes")
+            if (r in 12..trailer.size && ByteBuffer.wrap(payload, got, r).order(ByteOrder.LITTLE_ENDIAN).getInt(got) == TRAILER_MAGIC) {
+                // frame ended early: the trailer came instead of more data
+                System.arraycopy(payload, got, trailer, 0, r)
+                trailerSeen = true
+                break
+            }
+            got += r
+            if (r < size) break        // short transfer = end of the image data
+        }
+
+        // 3. trailer
+        var status = 0
+        var valid = got.toLong()
+        val tn = if (trailerSeen) trailer.size else link.streamIn(trailer, 0, trailer.size, 1000)
+        if (tn >= 12) {
+            val tb = ByteBuffer.wrap(trailer).order(ByteOrder.LITTLE_ENDIAN)
+            if (tb.getInt(0) == TRAILER_MAGIC) {
+                status = tb.getShort(16).toInt() and 0xFFFF
+                if (tn >= 28 || trailerSeen) valid = tb.getLong(20)
+                if (tb.getLong(8) != blockId) return bad("trailer belongs to another frame")
+            } else return bad("no trailer after the image")
+        } else return bad("no trailer after the image")
+        if (status != 0) return bad("camera flagged the frame: ${U3vDevice.statusName(status)}")
+        if (notImage) return bad("payload type 0x%04X is not an image".format(payloadType))
+        val expected = w.toLong() * h * bitsPerPixel(pf) / 8
+        if (expected > 0 && got < expected) return bad("incomplete frame ($got of $expected bytes)")
+        framesOk++
+        return RawFrame(blockId, pf, w, h, ox, oy, ts, payload, minOf(valid, got.toLong()).toInt(), status)
+    }
+
+    private fun bad(why: String): RawFrame? {
+        framesBad++
+        lastProblem = why
+        return null
+    }
+}

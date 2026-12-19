@@ -1,0 +1,398 @@
+package com.iknalos.spectrallive
+
+import com.iknalos.spectrallive.usb.UsbLink
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.ArrayDeque
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+/**
+ * An in-memory USB3 Vision camera, written from the standard's register map (GenCP ABRM,
+ * U3V SBRM/SIRM, manifest table, leader/payload/trailer) independently of the app's driver,
+ * so the driver's whole path runs on the PC: bootstrap, zipped XML, feature registers, streaming.
+ *
+ * Behaves strictly where a real camera would refuse: oversized reads, writes to locked
+ * features, too-small stream buffers (USB babble), stream size changes while streaming.
+ */
+class FakeU3vCamera(
+    val sensorWidth: Int = 64,
+    val sensorHeight: Int = 48,
+    private val maxCmd: Int = 1024,
+    private val maxAck: Int = 1024,
+    private val alignShift: Int = 3,
+    private val zipped: Boolean = true,
+    /** answer the first read of the XML file with a PENDING_ACK first */
+    private val pendingOnFile: Boolean = true,
+) : UsbLink {
+
+    companion object {
+        const val SBRM = 0x1000L
+        const val SIRM = 0x2000L
+        const val MANIFEST = 0x3000L
+        const val FILE = 0x10000L
+        const val R_WIDTH = 0x8000L
+        const val R_HEIGHT = 0x8004L
+        const val R_OFFX = 0x8008L
+        const val R_OFFY = 0x800CL
+        const val R_WMAX = 0x8010L
+        const val R_HMAX = 0x8014L
+        const val R_BINH = 0x8018L
+        const val R_BINV = 0x801CL
+        const val R_BINMODES = 0x8020L       // bits 0-1 horizontal mode, bits 8-9 vertical mode (0 Sum, 1 Average)
+        const val R_PIXFMT = 0x8028L
+        const val R_ACQMODE = 0x802CL
+        const val R_ACQSTART = 0x8030L
+        const val R_ACQSTOP = 0x8034L
+        const val R_EXPAUTO = 0x8038L
+        const val R_EXPRAW = 0x803CL
+        const val R_GAINAUTO = 0x8040L
+        const val R_GAINSEL = 0x8044L
+        const val R_GAIN = 0x8048L           // double
+        const val R_TLLOCK = 0x8050L
+        const val R_BLACK = 0x8054L          // float
+        const val R_GAMMA = 0x8058L          // float, must stay untouched
+
+        const val MONO8 = 0x01080001
+        const val MONO12 = 0x01100005
+        const val MONO12P = 0x010C0047
+
+        fun pixel(x: Int, y: Int, n: Long): Int = ((x * 31 + y * 17 + n * 5) % 4096).toInt()
+
+        val XML = """<?xml version="1.0" encoding="utf-8"?>
+<RegisterDescription ModelName="daA2500-14um" VendorName="Basler" SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0">
+  <Group Comment="image format">
+    <Integer Name="Width"><pValue>WidthReg</pValue><Min>16</Min><pMax>WidthMax</pMax><Inc>8</Inc><pIsLocked>TLParamsLocked</pIsLocked></Integer>
+    <IntReg Name="WidthReg"><Address>0x8000</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Sign>Unsigned</Sign><Endianess>LittleEndian</Endianess></IntReg>
+    <Integer Name="Height"><pValue>HeightReg</pValue><Min>16</Min><pMax>HeightMax</pMax><pIsLocked>TLParamsLocked</pIsLocked></Integer>
+    <IntReg Name="HeightReg"><Address>0x8004</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+    <Integer Name="OffsetX"><pValue>OffsetXReg</pValue><Min>0</Min><Max>4096</Max><pIsLocked>TLParamsLocked</pIsLocked></Integer>
+    <IntReg Name="OffsetXReg"><Address>0x8008</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+    <Integer Name="OffsetY"><pValue>OffsetYReg</pValue><Min>0</Min><Max>4096</Max><pIsLocked>TLParamsLocked</pIsLocked></Integer>
+    <IntReg Name="OffsetYReg"><Address>0x800C</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+    <IntReg Name="WidthMax"><Address>0x8010</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort></IntReg>
+    <IntReg Name="HeightMax"><Address>0x8014</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort></IntReg>
+    <Integer Name="BinningHorizontal"><pValue>BinHReg</pValue><Min>1</Min><Max>4</Max><pIsLocked>TLParamsLocked</pIsLocked></Integer>
+    <IntReg Name="BinHReg"><Address>0x8018</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+    <Integer Name="BinningVertical"><pValue>BinVReg</pValue><Min>1</Min><Max>4</Max><pIsLocked>TLParamsLocked</pIsLocked></Integer>
+    <IntReg Name="BinVReg"><Address>0x801C</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+    <Enumeration Name="BinningHorizontalMode">
+      <EnumEntry Name="Sum"><Value>0</Value></EnumEntry>
+      <EnumEntry Name="Average"><Value>1</Value></EnumEntry>
+      <pValue>BinHModeBits</pValue><pIsLocked>TLParamsLocked</pIsLocked>
+    </Enumeration>
+    <Enumeration Name="BinningVerticalMode">
+      <EnumEntry Name="Sum"><Value>0</Value></EnumEntry>
+      <EnumEntry Name="Average"><Value>1</Value></EnumEntry>
+      <pValue>BinVModeBits</pValue><pIsLocked>TLParamsLocked</pIsLocked>
+    </Enumeration>
+    <StructReg Comment="binning modes">
+      <Address>0x8020</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess>
+      <StructEntry Name="BinHModeBits"><LSB>0</LSB><MSB>1</MSB></StructEntry>
+      <StructEntry Name="BinVModeBits"><LSB>8</LSB><MSB>9</MSB></StructEntry>
+    </StructReg>
+    <Enumeration Name="PixelFormat">
+      <EnumEntry Name="Mono8"><Value>0x01080001</Value></EnumEntry>
+      <EnumEntry Name="Mono12"><Value>0x01100005</Value></EnumEntry>
+      <EnumEntry Name="Mono12p"><Value>0x010C0047</Value></EnumEntry>
+      <pValue>PixelFormatReg</pValue><pIsLocked>TLParamsLocked</pIsLocked>
+    </Enumeration>
+    <IntReg Name="PixelFormatReg"><Address>0x8028</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  </Group>
+  <Group Comment="acquisition">
+    <Enumeration Name="AcquisitionMode">
+      <EnumEntry Name="SingleFrame"><Value>0</Value></EnumEntry>
+      <EnumEntry Name="Continuous"><Value>2</Value></EnumEntry>
+      <pValue>AcqModeReg</pValue>
+    </Enumeration>
+    <IntReg Name="AcqModeReg"><Address>0x802C</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+    <Command Name="AcquisitionStart"><pValue>AcqStartReg</pValue><CommandValue>1</CommandValue></Command>
+    <IntReg Name="AcqStartReg"><Address>0x8030</Address><Length>4</Length><AccessMode>WO</AccessMode><pPort>Device</pPort></IntReg>
+    <Command Name="AcquisitionStop"><pValue>AcqStopReg</pValue><CommandValue>1</CommandValue></Command>
+    <IntReg Name="AcqStopReg"><Address>0x8034</Address><Length>4</Length><AccessMode>WO</AccessMode><pPort>Device</pPort></IntReg>
+    <Integer Name="TLParamsLocked"><pValue>TLLockReg</pValue><Min>0</Min><Max>1</Max></Integer>
+    <IntReg Name="TLLockReg"><Address>0x8050</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+  </Group>
+  <Group Comment="exposure and gain">
+    <Enumeration Name="ExposureAuto">
+      <EnumEntry Name="Off"><Value>0</Value></EnumEntry>
+      <EnumEntry Name="Once"><Value>1</Value></EnumEntry>
+      <EnumEntry Name="Continuous"><Value>2</Value></EnumEntry>
+      <pValue>ExpAutoReg</pValue>
+    </Enumeration>
+    <IntReg Name="ExpAutoReg"><Address>0x8038</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+    <Float Name="ExposureTime"><pValue>ExposureTimeConv</pValue><Min>21</Min><Max>1000000</Max><Unit>us</Unit><pIsLocked>ExposureLocked</pIsLocked></Float>
+    <Converter Name="ExposureTimeConv"><FormulaTo>FROM</FormulaTo><FormulaFrom>TO</FormulaFrom><pValue>ExposureTimeRaw</pValue><Slope>Increasing</Slope></Converter>
+    <IntReg Name="ExposureTimeRaw"><Address>0x803C</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+    <IntSwissKnife Name="ExposureLocked"><pVariable Name="EA">ExposureAuto</pVariable><Formula>EA != 0</Formula></IntSwissKnife>
+    <Enumeration Name="GainAuto">
+      <EnumEntry Name="Off"><Value>0</Value></EnumEntry>
+      <EnumEntry Name="Continuous"><Value>2</Value></EnumEntry>
+      <pValue>GainAutoReg</pValue>
+    </Enumeration>
+    <IntReg Name="GainAutoReg"><Address>0x8040</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+    <Enumeration Name="GainSelector">
+      <EnumEntry Name="All"><Value>0</Value></EnumEntry>
+      <pValue>GainSelReg</pValue>
+    </Enumeration>
+    <IntReg Name="GainSelReg"><Address>0x8044</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+    <Float Name="Gain"><pValue>GainReg</pValue><Min>0</Min><Max>24</Max><Unit>dB</Unit><pIsLocked>GainLocked</pIsLocked></Float>
+    <FloatReg Name="GainReg"><Address>0x8048</Address><Length>8</Length><AccessMode>RW</AccessMode><pPort>Device</pPort><Endianess>LittleEndian</Endianess></FloatReg>
+    <IntSwissKnife Name="GainLocked"><pVariable Name="GA">GainAuto</pVariable><Formula>GA != 0</Formula></IntSwissKnife>
+    <Float Name="BlackLevel"><pValue>BlackReg</pValue><Min>0</Min><Max>255</Max></Float>
+    <FloatReg Name="BlackReg"><Address>0x8054</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></FloatReg>
+    <Float Name="Gamma"><pValue>GammaReg</pValue><Min>0.25</Min><Max>4</Max></Float>
+    <FloatReg Name="GammaReg"><Address>0x8058</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></FloatReg>
+    <SwissKnife Name="ResultingFrameRate"><pVariable Name="E">ExposureTime</pVariable><Formula>1000000 / (E + 1000)</Formula><Unit>Hz</Unit></SwissKnife>
+  </Group>
+  <StringReg Name="DeviceModelName"><Address>0x44</Address><Length>64</Length><AccessMode>RO</AccessMode><pPort>Device</pPort></StringReg>
+  <StringReg Name="DeviceSerialNumber"><Address>0x144</Address><Length>64</Length><AccessMode>RO</AccessMode><pPort>Device</pPort></StringReg>
+  <Port Name="Device"/>
+</RegisterDescription>
+"""
+    }
+
+    val mem = ByteArray(0x40000)
+    private val bb = ByteBuffer.wrap(mem).order(ByteOrder.LITTLE_ENDIAN)
+    private val acks = ArrayDeque<ByteArray>()
+    private val stream = ArrayDeque<ByteArray>()
+    private var pendingSent = false
+
+    var acquiring = false; private set
+    var frameNo = 0L; private set
+    val refusals = ArrayList<String>()
+    val streamErrors = ArrayList<String>()
+    var writes = 0
+    var closed = false; private set
+
+    init {
+        fun str(a: Long, s: String) { s.toByteArray().copyInto(mem, a.toInt()) }
+        bb.putInt(0x0, 0x00010000)                          // GenCP 1.0
+        str(0x04, "Basler")
+        str(0x44, "daA2500-14um")
+        str(0x84, "dart")
+        str(0xC4, "fake 1.0")
+        str(0x104, "test camera")
+        str(0x144, "40012345")
+        str(0x184, "")
+        bb.putInt(0x1CC, 200)                               // max response ms
+        bb.putLong(0x1D0, MANIFEST)
+        bb.putLong(0x1D8, SBRM)
+        bb.putInt((SBRM + 0x00).toInt(), 0x00010000)        // U3V 1.0
+        bb.putInt((SBRM + 0x14).toInt(), maxCmd)
+        bb.putInt((SBRM + 0x18).toInt(), maxAck)
+        bb.putInt((SBRM + 0x1C).toInt(), 1)                 // one stream channel
+        bb.putLong((SBRM + 0x20).toInt(), SIRM)
+        bb.putInt((SIRM + 0x00).toInt(), alignShift shl 24) // SI info: payload alignment 2^shift
+        // the description file
+        val file = if (zipped) {
+            val out = ByteArrayOutputStream()
+            ZipOutputStream(out).use { z -> z.putNextEntry(ZipEntry("Basler_daA2500-14um.xml")); z.write(XML.toByteArray()); z.closeEntry() }
+            out.toByteArray()
+        } else XML.toByteArray()
+        file.copyInto(mem, FILE.toInt())
+        bb.putLong(MANIFEST.toInt(), 1)
+        val e = (MANIFEST + 8).toInt()
+        bb.putInt(e, 0x01020003)                            // file version 1.2.3
+        bb.putInt(e + 4, ((if (zipped) 1 else 0) shl 10) or (1 shl 24))
+        bb.putLong(e + 8, FILE)
+        bb.putLong(e + 16, file.size.toLong())
+        // power-on defaults that differ from what the app wants
+        bb.putInt(R_WIDTH.toInt(), sensorWidth / 2)
+        bb.putInt(R_HEIGHT.toInt(), sensorHeight / 2)
+        bb.putInt(R_OFFX.toInt(), 8)
+        bb.putInt(R_OFFY.toInt(), 8)
+        bb.putInt(R_WMAX.toInt(), sensorWidth)
+        bb.putInt(R_HMAX.toInt(), sensorHeight)
+        bb.putInt(R_BINH.toInt(), 1)
+        bb.putInt(R_BINV.toInt(), 1)
+        bb.putInt(R_BINMODES.toInt(), 0x00000000)          // both Sum
+        bb.putInt(R_PIXFMT.toInt(), MONO8)
+        bb.putInt(R_ACQMODE.toInt(), 0)
+        bb.putInt(R_EXPAUTO.toInt(), 2)                     // Continuous
+        bb.putInt(R_EXPRAW.toInt(), 5000)
+        bb.putInt(R_GAINAUTO.toInt(), 2)
+        bb.putDouble(R_GAIN.toInt(), 6.0)
+        bb.putFloat(R_BLACK.toInt(), 0f)
+        bb.putFloat(R_GAMMA.toInt(), 0.7f)
+    }
+
+    fun u32(a: Long) = bb.getInt(a.toInt()).toLong() and 0xFFFFFFFFL
+    private fun siEnabled() = u32(SIRM + 4) and 1L == 1L
+    val width get() = u32(R_WIDTH).toInt()
+    val height get() = u32(R_HEIGHT).toInt()
+    val pixelFormat get() = u32(R_PIXFMT).toInt()
+    val gainDb get() = bb.getDouble(R_GAIN.toInt())
+    val exposureRaw get() = u32(R_EXPRAW)
+    val binModes get() = u32(R_BINMODES)
+    val gamma get() = bb.getFloat(R_GAMMA.toInt())
+
+    private fun payloadBytes(): Long {
+        val px = width.toLong() * height
+        return when (pixelFormat) {
+            MONO8 -> px
+            MONO12 -> px * 2
+            MONO12P -> (px * 3 + 1) / 2
+            else -> px * 2
+        }
+    }
+
+    // ------------------------------------------------------------------ control pipe (GenCP)
+
+    override fun controlOut(data: ByteArray, len: Int, timeoutMs: Int): Int {
+        if (closed) return -1
+        val b = ByteBuffer.wrap(data, 0, len).order(ByteOrder.LITTLE_ENDIAN)
+        require(b.int == 0x43563355) { "bad command prefix" }
+        val flags = b.short.toInt() and 0xFFFF
+        val cmd = b.short.toInt() and 0xFFFF
+        val scdLen = b.short.toInt() and 0xFFFF
+        val id = b.short.toInt() and 0xFFFF
+        require(flags and 0x4000 != 0) { "driver must request acknowledges" }
+        require(len == 12 + scdLen) { "length field $scdLen does not match $len bytes" }
+        if (len > maxCmd) { ack(0x8002, cmd + 1, id, ByteArray(0)); refusals += "command of $len bytes > max $maxCmd"; return len }
+        when (cmd) {
+            0x0800 -> {
+                val addr = b.long
+                b.short
+                val count = b.short.toInt() and 0xFFFF
+                if (12 + count > maxAck) { refusals += "read of $count bytes > max answer"; ack(0x8002, 0x0801, id, ByteArray(0)); return len }
+                if (addr < 0 || addr + count > mem.size) { refusals += "read outside memory 0x%X".format(addr); ack(0x8003, 0x0801, id, ByteArray(0)); return len }
+                if (pendingOnFile && !pendingSent && addr == FILE) {
+                    pendingSent = true
+                    val p = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putShort(0).putShort(300).array()
+                    ack(0, 0x0805, id, p)
+                }
+                ack(0, 0x0801, id, mem.copyOfRange(addr.toInt(), (addr + count).toInt()))
+            }
+            0x0802 -> {
+                val addr = b.long
+                val n = scdLen - 8
+                val payload = ByteArray(n).also { b.get(it) }
+                val status = write(addr, payload)
+                if (status != 0) refusals += "write 0x%X refused 0x%04X".format(addr, status)
+                ack(status, 0x0803, id, ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putShort(0).putShort(if (status == 0) n.toShort() else 0).array())
+            }
+            else -> ack(0x8001, cmd + 1, id, ByteArray(0))
+        }
+        return len
+    }
+
+    private fun ack(status: Int, cmd: Int, id: Int, scd: ByteArray) {
+        val a = ByteBuffer.allocate(12 + scd.size).order(ByteOrder.LITTLE_ENDIAN)
+        a.putInt(0x43563355).putShort(status.toShort()).putShort(cmd.toShort()).putShort(scd.size.toShort()).putShort(id.toShort()).put(scd)
+        acks.addLast(a.array())
+    }
+
+    /** Applies a register write like the camera's firmware would; returns a GenCP status. */
+    private fun write(addr: Long, data: ByteArray): Int {
+        writes++
+        if (addr + data.size > mem.size || addr < 0x1000 && addr != 0x184L) return 0x8004    // ABRM read-only (except the user name)
+        val v = if (data.size >= 4) ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL else 0L
+        val locked = u32(R_TLLOCK) != 0L
+        when (addr) {
+            R_WIDTH, R_HEIGHT, R_OFFX, R_OFFY, R_BINH, R_BINV, R_BINMODES, R_PIXFMT -> if (locked) return 0x8006
+            R_WMAX, R_HMAX -> return 0x8004
+            R_EXPRAW -> if (u32(R_EXPAUTO) != 0L) return 0x8006
+            R_GAIN -> if (u32(R_GAINAUTO) != 0L) return 0x8006
+            R_ACQSTART -> { if (v == 1L) { acquiring = true; stream.clear() }; return 0 }
+            R_ACQSTOP -> { if (v == 1L) acquiring = false; return 0 }
+            SIRM + 0x18, SIRM + 0x1C, SIRM + 0x20, SIRM + 0x24, SIRM + 0x28, SIRM + 0x2C -> if (siEnabled()) return 0x800F
+            SIRM + 0x04 -> if (v and 1L == 0L) stream.clear()
+        }
+        if (addr == R_WIDTH && (v > sensorWidth || v % 8 != 0L)) return 0x8002
+        data.copyInto(mem, addr.toInt())
+        updateSirm()
+        return 0
+    }
+
+    private fun updateSirm() {
+        bb.putLong((SIRM + 0x08).toInt(), payloadBytes())   // required payload size
+        bb.putInt((SIRM + 0x10).toInt(), 52)                // required leader size
+        bb.putInt((SIRM + 0x14).toInt(), 32)                // required trailer size
+    }
+
+    override fun controlIn(buf: ByteArray, len: Int, timeoutMs: Int): Int {
+        val a = acks.pollFirst() ?: return -1
+        if (a.size > len) { refusals += "answer of ${a.size} bytes into a $len-byte buffer"; return -1 }
+        a.copyInto(buf)
+        return a.size
+    }
+
+    // ------------------------------------------------------------------ stream pipe
+
+    private fun queueFrame() {
+        val w = width
+        val h = height
+        val pf = pixelFormat
+        val n = frameNo++
+        val img = ByteArray(payloadBytes().toInt())
+        val ib = ByteBuffer.wrap(img).order(ByteOrder.LITTLE_ENDIAN)
+        val ox = u32(R_OFFX).toInt()
+        val oy = u32(R_OFFY).toInt()
+        when (pf) {
+            MONO8 -> for (y in 0 until h) for (x in 0 until w) img[y * w + x] = (pixel(x + ox, y + oy, n) shr 4).toByte()
+            MONO12 -> for (y in 0 until h) for (x in 0 until w) ib.putShort((y * w + x) * 2, pixel(x + ox, y + oy, n).toShort())
+            MONO12P -> {
+                // PFNC Mono12p: two pixels in three bytes, least significant bits first
+                var o = 0
+                var i = 0
+                val total = w * h
+                while (i < total) {
+                    val a = pixel((i % w) + ox, i / w + oy, n)
+                    val b = if (i + 1 < total) pixel(((i + 1) % w) + ox, (i + 1) / w + oy, n) else 0
+                    img[o] = (a and 0xFF).toByte()
+                    if (o + 1 < img.size) img[o + 1] = (((a shr 8) and 0x0F) or ((b and 0x0F) shl 4)).toByte()
+                    if (o + 2 < img.size) img[o + 2] = (b shr 4).toByte()
+                    o += 3; i += 2
+                }
+            }
+        }
+        val blockId = n + 1
+        val leader = ByteBuffer.allocate(52).order(ByteOrder.LITTLE_ENDIAN)
+        leader.putInt(0x4C563355).putShort(0).putShort(52).putLong(blockId).putShort(0).putShort(1)
+            .putLong(1_000_000L * n).putInt(pf).putInt(w).putInt(h).putInt(ox).putInt(oy).putShort(0).putShort(0)
+        stream.addLast(leader.array())
+        val size = u32(SIRM + 0x1C).toInt()
+        val count = u32(SIRM + 0x20).toInt()
+        val final1 = u32(SIRM + 0x24).toInt()
+        val final2 = u32(SIRM + 0x28).toInt()
+        var pos = 0
+        for (k in 0 until count) {
+            if (pos >= img.size) break
+            val m = minOf(size, img.size - pos)
+            stream.addLast(img.copyOfRange(pos, pos + m)); pos += m
+        }
+        for (f in listOf(final1, final2)) {
+            if (f <= 0 || pos >= img.size) continue
+            val m = minOf(f, img.size - pos)
+            stream.addLast(img.copyOfRange(pos, pos + m)); pos += m
+        }
+        if (pos < img.size) streamErrors += "stream layout holds $pos of ${img.size} bytes"
+        val trailer = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+        trailer.putInt(0x54563355).putShort(0).putShort(32).putLong(blockId).putShort(0).putShort(0)
+            .putLong(pos.toLong()).putInt(h)
+        stream.addLast(trailer.array())
+    }
+
+    override fun streamIn(buf: ByteArray, offset: Int, len: Int, timeoutMs: Int): Int {
+        if (closed) return -1
+        if (!(siEnabled() && acquiring)) { Thread.sleep(minOf(timeoutMs, 5).toLong()); return -1 }
+        if (stream.isEmpty()) queueFrame()
+        val c = stream.pollFirst() ?: return -1
+        val maxLeader = u32(SIRM + 0x18).toInt()
+        val maxTrailer = u32(SIRM + 0x2C).toInt()
+        val magic = if (c.size >= 4) ByteBuffer.wrap(c).order(ByteOrder.LITTLE_ENDIAN).getInt(0) else 0
+        if (magic == 0x4C563355 && c.size > maxLeader) streamErrors += "leader ${c.size} > max leader $maxLeader"
+        if (magic == 0x54563355 && c.size > maxTrailer) streamErrors += "trailer ${c.size} > max trailer $maxTrailer"
+        if (c.size > len) { streamErrors += "babble: ${c.size}-byte transfer into a $len-byte request"; return -1 }
+        c.copyInto(buf, offset)
+        Thread.sleep(0, 200_000)
+        return c.size
+    }
+
+    override fun clearStreamHalt() = true
+    override val streamMaxPacket = 1024
+    override val speedName = "USB 3 (SuperSpeed, test)"
+    override fun close() { closed = true }
+}

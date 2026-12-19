@@ -1,0 +1,192 @@
+package com.iknalos.spectrallive
+
+import com.iknalos.spectrallive.camera.CameraSession
+import com.iknalos.spectrallive.camera.Frame
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** The whole camera path against the fake USB3 Vision camera: bootstrap → configure → stream. */
+class CameraSessionTest {
+
+    private fun waitFrame(s: CameraSession, after: Long = -1, ms: Long = 5000, ok: (Frame) -> Boolean = { true }): Frame {
+        val until = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < until) {
+            val f = s.latest()
+            if (f != null && f.blockId > after && !f.settling && ok(f)) return f
+            f?.release()
+            Thread.sleep(5)
+        }
+        throw AssertionError("no frame (stream problem: ${s.lastStreamProblem}, error: ${s.lastError})")
+    }
+
+    private fun check(f: Frame, cam: FakeU3vCamera) {
+        val n = f.blockId - 1           // fake's frame counter
+        for ((x, y) in listOf(0 to 0, 1 to 0, f.width - 1 to 0, 5 to 7, f.width - 1 to f.height - 1, f.width / 2 to f.height / 3))
+            assertEquals("pixel $x,$y", FakeU3vCamera.pixel(x, y, n), f.at(y, x))
+        assertEquals(cam.sensorWidth, f.width)
+        assertEquals(cam.sensorHeight, f.height)
+    }
+
+    @Test
+    fun bootstrapReadsInfoAndZippedXml() {
+        val cam = FakeU3vCamera()
+        val s = CameraSession(cam) { }
+        s.open()
+        val info = s.info!!
+        assertEquals("Basler", info.manufacturer)
+        assertEquals("daA2500-14um", info.model)
+        assertEquals("40012345", info.serial)
+        assertEquals("1.0", info.u3vVersion)
+        assertEquals(1024, info.maxAckBytes)
+        assertEquals("Basler_daA2500-14um.xml", info.xmlFile)
+        assertTrue(s.nodes.has("ExposureTime"))
+        assertEquals("daA2500-14um", s.nodes.getString("DeviceModelName"))
+        assertTrue("refusals: ${cam.refusals}", cam.refusals.isEmpty())
+    }
+
+    @Test
+    fun configureAppliesExactlyTheSetUp() {
+        val cam = FakeU3vCamera()
+        val s = CameraSession(cam) { }
+        s.open()
+        val st = s.configure(18000.0, null)
+        assertTrue("problems: ${st.problems}", st.problems.isEmpty())
+        assertEquals(FakeU3vCamera.MONO12, cam.pixelFormat)
+        assertEquals("Mono12", st.pixelFormat)
+        assertEquals(0.0, cam.gainDb, 0.0)
+        assertEquals(0.0, st.gainDb, 0.0)
+        assertEquals(18000L, cam.exposureRaw)
+        assertEquals(18000.0, st.exposureUs, 1e-9)
+        assertEquals(0L, cam.u32(FakeU3vCamera.R_EXPAUTO))
+        assertEquals(0L, cam.u32(FakeU3vCamera.R_GAINAUTO))
+        assertEquals("Off", st.exposureAuto)
+        assertEquals("Off", st.gainAuto)
+        // binning factor 1, both modes Average (bit fields in one register)
+        assertEquals(0x0101L, cam.binModes)
+        assertEquals("1, Average", st.binningH)
+        assertEquals("1, Average", st.binningV)
+        assertEquals(1L, cam.u32(FakeU3vCamera.R_BINH))
+        // full sensor
+        assertEquals(cam.sensorWidth, cam.width)
+        assertEquals(cam.sensorHeight, cam.height)
+        assertEquals(0L, cam.u32(FakeU3vCamera.R_OFFX))
+        assertEquals(0L, cam.u32(FakeU3vCamera.R_OFFY))
+        assertEquals(2L, cam.u32(FakeU3vCamera.R_ACQMODE))
+        // everything else untouched
+        assertEquals(0.7f, cam.gamma, 0f)
+        assertEquals(21.0, st.exposureMinUs, 0.0)
+        assertEquals(1_000_000.0, st.exposureMaxUs, 0.0)
+        assertTrue("refusals: ${cam.refusals}", cam.refusals.isEmpty())
+    }
+
+    @Test
+    fun streamsMono12FramesAndChangesExposureLive() {
+        val cam = FakeU3vCamera()
+        val s = CameraSession(cam) { }
+        s.open()
+        s.configure(18000.0, null)
+        s.start()
+        try {
+            val f = waitFrame(s)
+            check(f, cam)
+            assertEquals(18000.0, f.exposureUs, 1e-9)
+            assertEquals(0.0, f.gainDb, 0.0)
+            assertEquals("Mono12", f.pixelFormat)
+            val id = f.blockId
+            f.release()
+            // a second, newer frame
+            val g = waitFrame(s, after = id)
+            check(g, cam)
+            g.release()
+            // exposure while streaming: frames come with the new label, and once one has it, no
+            // later settled frame carries the old one (labels follow the frames, never lag behind)
+            val st = s.setExposure(2500.0)
+            assertEquals(2500.0, st.exposureUs, 1e-9)
+            assertEquals(2500L, cam.exposureRaw)
+            val h = waitFrame(s, after = id + 1) { it.exposureUs == 2500.0 }
+            val first = h.blockId
+            h.release()
+            repeat(5) {
+                val k = waitFrame(s, after = first + it)
+                assertEquals("frame ${k.blockId}", 2500.0, k.exposureUs, 1e-9)
+                k.release()
+            }
+        } finally {
+            s.stop()
+        }
+        assertFalse(cam.acquiring)
+        assertTrue("stream errors: ${cam.streamErrors}", cam.streamErrors.isEmpty())
+        assertTrue("refusals: ${cam.refusals}", cam.refusals.isEmpty())
+        assertTrue(s.framesOk >= 3)
+        assertEquals(0L, s.framesBad)
+    }
+
+    @Test
+    fun bigFramesUseSeveralTransfersAndAFinalOne() {
+        // 1024 x 1100 x 2 bytes = 2,252,800 B = 2 x 1 MiB + 155,648 B
+        val cam = FakeU3vCamera(sensorWidth = 1024, sensorHeight = 1100)
+        val s = CameraSession(cam) { }
+        s.open()
+        s.configure(18000.0, null)
+        s.start()
+        try {
+            val f = waitFrame(s)
+            check(f, cam)
+            f.release()
+        } finally {
+            s.stop()
+        }
+        assertTrue("stream errors: ${cam.streamErrors}", cam.streamErrors.isEmpty())
+    }
+
+    @Test
+    fun restartAfterStopAndUnzippedXml() {
+        val cam = FakeU3vCamera(zipped = false, pendingOnFile = false, maxAck = 512)
+        val s = CameraSession(cam) { }
+        s.open()
+        assertEquals("description.xml", s.info!!.xmlFile)
+        s.configure(1000.0, null)
+        s.start()
+        waitFrame(s).release()
+        s.stop()
+        // reconfigure while stopped (exposure + same set-up), start again
+        val st = s.configure(4000.0, null)
+        assertTrue(st.problems.isEmpty())
+        s.start()
+        val f = waitFrame(s)
+        check(f, cam)
+        assertEquals(4000.0, f.exposureUs, 1e-9)
+        f.release()
+        s.close()
+        assertTrue(cam.closed)
+        assertTrue("refusals: ${cam.refusals}", cam.refusals.isEmpty())
+    }
+
+    @Test
+    fun blackLevelOnlyWhenTheModelAsks() {
+        val cam = FakeU3vCamera()
+        val s = CameraSession(cam) { }
+        s.open()
+        s.configure(18000.0, null)
+        assertEquals(0.0, s.nodes.getFloat("BlackLevel"), 0.0)
+        s.configure(18000.0, 12.0)
+        assertEquals(12.0, s.nodes.getFloat("BlackLevel"), 0.0)
+    }
+
+    @Test
+    fun describeAllNeverThrows() {
+        val cam = FakeU3vCamera()
+        val s = CameraSession(cam) { }
+        s.open()
+        s.configure(18000.0, null)
+        val d = s.describeAll().toMap()
+        assertEquals("Mono12", d["PixelFormat"])
+        assertEquals("Average", d["BinningHorizontalMode"])
+        assertNotNull(d["ExposureTime"])
+        assertEquals("18000 us", d["ExposureTime"])
+        assertEquals("0 dB", d["Gain"])
+    }
+}

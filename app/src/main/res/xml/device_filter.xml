@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Basler cameras (USB vendor 0x2676 = 9846) -->
+    <usb-device vendor-id="9846" />
+    <!-- any USB3 Vision camera: miscellaneous class 0xEF, subclass 0x05 -->
+    <usb-device class="239" subclass="5" />
+</resources>

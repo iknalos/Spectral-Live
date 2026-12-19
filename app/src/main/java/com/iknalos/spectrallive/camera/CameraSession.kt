@@ -1,0 +1,379 @@
+package com.iknalos.spectrallive.camera
+
+import com.iknalos.spectrallive.genicam.NodeMap
+import com.iknalos.spectrallive.usb.DeviceInfo
+import com.iknalos.spectrallive.usb.Pfnc
+import com.iknalos.spectrallive.usb.U3vDevice
+import com.iknalos.spectrallive.usb.U3vStream
+import com.iknalos.spectrallive.usb.UsbLink
+import com.iknalos.spectrallive.usb.unpackTo12
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+import kotlin.math.log10
+import kotlin.math.pow
+
+/**
+ * One frame as 12-bit counts (0..4095), full sensor, row-major. Reference-counted so the pixel
+ * buffer can be reused once nobody looks at it any more ([acquire]/[release]).
+ */
+class Frame internal constructor(
+    val width: Int,
+    val height: Int,
+    val pixels: ShortArray,
+    val exposureUs: Double,
+    val gainDb: Double,
+    val pixelFormat: String,
+    val blockId: Long,
+    val timeMs: Long,
+    /** settings changed just before this frame: it may still be at the old exposure */
+    val settling: Boolean,
+    private val pool: ((ShortArray) -> Unit)?,
+) {
+    private val refs = AtomicInteger(1)
+    fun acquire(): Frame { refs.incrementAndGet(); return this }
+    fun release() { if (refs.decrementAndGet() == 0) pool?.invoke(pixels) }
+
+    fun at(y: Int, x: Int): Int = pixels[y * width + x].toInt() and 0xFFFF
+
+    companion object {
+        /** a frame not tied to a camera (saved pictures, tests) */
+        fun standalone(width: Int, height: Int, pixels: ShortArray, exposureUs: Double, gainDb: Double, format: String = "Mono12") =
+            Frame(width, height, pixels, exposureUs, gainDb, format, 0, System.currentTimeMillis(), false, null)
+    }
+}
+
+/** What the camera was set to, read back from the camera itself. */
+data class CameraSettings(
+    val pixelFormat: String = "",
+    val exposureUs: Double = Double.NaN,
+    val exposureMinUs: Double = Double.NaN,
+    val exposureMaxUs: Double = Double.NaN,
+    val exposureAuto: String = "",
+    val gainDb: Double = Double.NaN,
+    val gainAuto: String = "",
+    val binningH: String = "",
+    val binningV: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val offsetX: Int = 0,
+    val offsetY: Int = 0,
+    val blackLevel: String = "",
+    val gamma: String = "",
+    val frameRate: String = "",
+    val temperature: String = "",
+    /** settings the camera refused or doesn't have; shown to the user, never silently ignored */
+    val problems: List<String> = emptyList(),
+) {
+    val gainFactor: Double get() = if (gainDb.isNaN()) Double.NaN else 10.0.pow(gainDb / 20.0)
+}
+
+/**
+ * A connected USB3 Vision camera: open → [configure] → [start] streaming → frames via [latest].
+ * Configure applies exactly the user's set-up and leaves every other camera setting as it is:
+ *  - full sensor (offsets 0, width/height max), binning factor 1, binning modes Average
+ *  - pixel format Mono12 (12-bit; Mono12p if the camera has no Mono12)
+ *  - exposure auto Off, exposure as typed by the user
+ *  - gain auto Off, gain 0 dB (= x1, no multiplication)
+ *  - black level only if the loaded model asks for one
+ */
+class CameraSession(private val link: UsbLink, private val log: (String) -> Unit) {
+
+    val device = U3vDevice(link, log)
+    private val stream = U3vStream(device, link, log)
+    lateinit var nodes: NodeMap; private set
+    lateinit var xml: ByteArray; private set
+    val info: DeviceInfo? get() = device.info
+    val usbSpeed: String? get() = link.speedName
+
+    /**
+     * The settings as one snapshot with a generation number. Every change bumps the generation
+     * (once before writing, once after reading back), and each frame takes its exposure label and
+     * its "settling" flag from the same snapshot, so a frame is never labelled with settings it
+     * was not taken with.
+     */
+    private class Applied(val settings: CameraSettings, val gen: Long)
+    @Volatile private var applied = Applied(CameraSettings(), 0)
+    val settings: CameraSettings get() = applied.settings
+    private fun bump(newSettings: CameraSettings = applied.settings) { applied = Applied(newSettings, applied.gen + 1) }
+    @Volatile var streaming = false; private set
+    @Volatile var lastError: String? = null; private set
+    @Volatile var fps = 0.0; private set
+    val framesOk get() = stream.framesOk
+    val framesBad get() = stream.framesBad
+    val lastStreamProblem get() = stream.lastProblem
+
+    private val latestRef = AtomicReference<Frame?>(null)
+    private val pool = ArrayBlockingQueue<ShortArray>(4)
+    private var thread: Thread? = null
+    private val lock = Any()
+
+    fun open() {
+        xml = device.bootstrap()
+        nodes = NodeMap(xml, device)
+        log("Camera description: ${nodes.nodeNames.size} features (${nodes.vendorName} ${nodes.modelName})")
+    }
+
+    // ------------------------------------------------------------------ configure
+
+    private fun has(n: String) = nodes.has(n)
+
+    private inline fun attempt(problems: MutableList<String>, what: String, block: () -> Unit) {
+        try { block() } catch (e: Exception) {
+            val m = "$what: ${e.message}"
+            problems += m
+            log(m)
+        }
+    }
+
+    fun configure(exposureUs: Double, blackLevel: Double?): CameraSettings = synchronized(lock) {
+        val problems = ArrayList<String>()
+        val wasStreaming = streaming
+        if (wasStreaming) stopInternal()
+        // unlock parameters that only change while not streaming
+        if (has("TLParamsLocked")) attempt(problems, "Unlock settings") { nodes.setInt("TLParamsLocked", 0) }
+        if (has("AcquisitionStop")) try { nodes.execute("AcquisitionStop") } catch (_: Exception) { }
+
+        // binning: factor 1 (the 9x9 filter mosaic must stay pixel for pixel), mode Average
+        for (dir in listOf("Horizontal", "Vertical")) {
+            val f = "Binning$dir"
+            if (has(f) && nodes.isAvailable(f)) attempt(problems, "Binning $dir 1") {
+                if (nodes.getInt(f) != 1L) nodes.setInt(f, 1)
+            }
+            val m = "Binning${dir}Mode"
+            if (has(m) && nodes.isAvailable(m)) attempt(problems, "Binning $dir mode Average") {
+                if (nodes.getEnum(m) != "Average") nodes.setEnum(m, "Average")
+            }
+        }
+        // whole sensor: the models know filter positions by sensor pixel
+        attempt(problems, "Full sensor") {
+            if (has("OffsetX") && nodes.isWritable("OffsetX") && nodes.getInt("OffsetX") != 0L) nodes.setInt("OffsetX", 0)
+            if (has("OffsetY") && nodes.isWritable("OffsetY") && nodes.getInt("OffsetY") != 0L) nodes.setInt("OffsetY", 0)
+            if (has("Width") && nodes.isWritable("Width")) {
+                val wMax = nodes.intMax("Width")
+                if (nodes.getInt("Width") != wMax) nodes.setInt("Width", wMax)
+            }
+            if (has("Height") && nodes.isWritable("Height")) {
+                val hMax = nodes.intMax("Height")
+                if (nodes.getInt("Height") != hMax) nodes.setInt("Height", hMax)
+            }
+        }
+        // 12-bit
+        attempt(problems, "Pixel format 12-bit") {
+            val entries = nodes.enumEntries("PixelFormat")
+            val want = listOf("Mono12", "Mono12p", "Mono12Packed").firstOrNull { it in entries }
+                ?: throw IllegalStateException("the camera offers no 12-bit format (has ${entries.joinToString()})")
+            if (nodes.getEnum("PixelFormat") != want) nodes.setEnum("PixelFormat", want)
+        }
+        if (has("AcquisitionMode")) attempt(problems, "Continuous acquisition") {
+            if (nodes.getEnum("AcquisitionMode") != "Continuous") nodes.setEnum("AcquisitionMode", "Continuous")
+        }
+        // auto off, then fixed values
+        if (has("ExposureAuto")) attempt(problems, "Exposure auto Off") {
+            if (nodes.getEnum("ExposureAuto") != "Off") nodes.setEnum("ExposureAuto", "Off")
+        }
+        attempt(problems, "Exposure") { writeExposure(exposureUs) }
+        if (has("GainAuto")) attempt(problems, "Gain auto Off") {
+            if (nodes.getEnum("GainAuto") != "Off") nodes.setEnum("GainAuto", "Off")
+        }
+        attempt(problems, "Gain x1 (0 dB)") { writeGainOne() }
+        if (blackLevel != null) attempt(problems, "Black level ${blackLevel}") {
+            if (has("BlackLevelSelector") && "All" in nodes.enumEntries("BlackLevelSelector")) nodes.setEnum("BlackLevelSelector", "All")
+            when {
+                has("BlackLevel") -> nodes.setFloat("BlackLevel", blackLevel)
+                has("BlackLevelRaw") -> nodes.setInt("BlackLevelRaw", blackLevel.toLong())
+                else -> throw IllegalStateException("no black level setting")
+            }
+        }
+        bump(readBack(problems))
+        if (wasStreaming) startInternal()
+        settings
+    }
+
+    private fun exposureNode(): String? = listOf("ExposureTime", "ExposureTimeAbs").firstOrNull { has(it) && nodes.isAvailable(it) }
+
+    private fun writeExposure(us: Double) {
+        val n = exposureNode()
+        if (n != null) {
+            val lo = try { nodes.floatMin(n) } catch (_: Exception) { 1.0 }
+            val hi = try { nodes.floatMax(n) } catch (_: Exception) { 1e7 }
+            val v = us.coerceIn(lo, hi)
+            if (v != us) log("Exposure ${us} µs is outside ${lo}..${hi} µs; using $v")
+            bump()
+            nodes.setFloat(n, v)
+        } else if (has("ExposureTimeRaw")) {
+            bump()
+            nodes.setInt("ExposureTimeRaw", us.toLong())
+        } else throw IllegalStateException("the camera has no exposure setting")
+    }
+
+    private fun writeGainOne() {
+        if (has("GainSelector")) {
+            val e = nodes.enumEntries("GainSelector")
+            if ("All" in e && nodes.getEnum("GainSelector") != "All") nodes.setEnum("GainSelector", "All")
+        }
+        when {
+            has("Gain") -> nodes.setFloat("Gain", 0.0)
+            has("GainAbs") -> nodes.setFloat("GainAbs", 0.0)
+            has("GainRaw") -> nodes.setInt("GainRaw", nodes.intMin("GainRaw"))
+            else -> throw IllegalStateException("the camera has no gain setting")
+        }
+        bump()
+    }
+
+    /** Changes only the exposure (works while streaming). Returns the exposure the camera reports. */
+    fun setExposure(us: Double): CameraSettings = synchronized(lock) {
+        val problems = ArrayList<String>()
+        attempt(problems, "Exposure") { writeExposure(us) }
+        bump(readBack(problems + settings.problems.filterNot { it.startsWith("Exposure:") }))
+        settings
+    }
+
+    private fun readBack(problems: List<String>): CameraSettings {
+        fun txt(n: String) = if (has(n)) nodes.describe(n) else ""
+        fun dbl(n: String) = try { if (has(n)) nodes.getFloat(n) else Double.NaN } catch (_: Exception) { Double.NaN }
+        fun int(n: String) = try { if (has(n)) nodes.getInt(n).toInt() else 0 } catch (_: Exception) { 0 }
+        val en = exposureNode()
+        val expo = if (en != null) dbl(en) else if (has("ExposureTimeRaw")) int("ExposureTimeRaw").toDouble() else Double.NaN
+        val gainDb = when {
+            has("Gain") -> dbl("Gain")
+            has("GainAbs") -> dbl("GainAbs")
+            else -> Double.NaN
+        }
+        fun binning(dir: String): String {
+            val f = if (has("Binning$dir")) txt("Binning$dir") else "1"
+            val m = if (has("Binning${dir}Mode")) txt("Binning${dir}Mode") else "-"
+            return "$f, $m"
+        }
+        return CameraSettings(
+            pixelFormat = txt("PixelFormat"),
+            exposureUs = expo,
+            exposureMinUs = if (en != null) try { nodes.floatMin(en) } catch (_: Exception) { Double.NaN } else Double.NaN,
+            exposureMaxUs = if (en != null) try { nodes.floatMax(en) } catch (_: Exception) { Double.NaN } else Double.NaN,
+            exposureAuto = txt("ExposureAuto"),
+            gainDb = gainDb,
+            gainAuto = txt("GainAuto"),
+            binningH = binning("Horizontal"),
+            binningV = binning("Vertical"),
+            width = int("Width"),
+            height = int("Height"),
+            offsetX = int("OffsetX"),
+            offsetY = int("OffsetY"),
+            blackLevel = listOf("BlackLevel", "BlackLevelRaw").firstOrNull { has(it) }?.let { txt(it) } ?: "",
+            gamma = if (has("Gamma")) txt("Gamma") else "",
+            frameRate = listOf("ResultingFrameRate", "AcquisitionResultingFrameRate", "ResultingFrameRateAbs").firstOrNull { has(it) }?.let { txt(it) } ?: "",
+            temperature = listOf("DeviceTemperature", "TemperatureAbs").firstOrNull { has(it) }?.let { txt(it) } ?: "",
+            problems = problems,
+        )
+    }
+
+    /** Every feature the app cares about, as text, for the diagnostics page. */
+    fun describeAll(): List<Pair<String, String>> = listOf(
+        "DeviceVendorName", "DeviceModelName", "DeviceSerialNumber", "DeviceFirmwareVersion", "DeviceLinkSpeed",
+        "Width", "Height", "OffsetX", "OffsetY", "BinningHorizontal", "BinningHorizontalMode", "BinningVertical",
+        "BinningVerticalMode", "PixelFormat", "ExposureMode", "ExposureAuto", "ExposureTime", "GainAuto", "GainSelector",
+        "Gain", "BlackLevelSelector", "BlackLevel", "Gamma", "DefectPixelCorrectionMode", "AcquisitionMode",
+        "AcquisitionFrameRateEnable", "AcquisitionFrameRate", "ResultingFrameRate", "PayloadSize", "TLParamsLocked",
+        "DeviceTemperature",
+    ).filter { has(it) }.map { it to nodes.describe(it) }
+
+    // ------------------------------------------------------------------ streaming
+
+    fun start() = synchronized(lock) { startInternal() }
+    fun stop() = synchronized(lock) { stopInternal() }
+
+    private fun startInternal() {
+        if (streaming) return
+        stream.disable()
+        stream.drain()
+        stream.configure()
+        if (has("TLParamsLocked")) try { nodes.setInt("TLParamsLocked", 1) } catch (e: Exception) { log("Lock settings: ${e.message}") }
+        stream.enable()
+        nodes.execute("AcquisitionStart")
+        streaming = true
+        lastError = null
+        val t = Thread({ grabLoop() }, "camera-grab")
+        t.priority = Thread.MAX_PRIORITY - 1
+        thread = t
+        t.start()
+        log("Streaming started")
+    }
+
+    private fun stopInternal() {
+        if (!streaming) return
+        streaming = false
+        thread?.join(3000)
+        thread = null
+        try { if (has("AcquisitionStop")) nodes.execute("AcquisitionStop") } catch (e: Exception) { log("Stop: ${e.message}") }
+        stream.disable()
+        try { if (has("TLParamsLocked")) nodes.setInt("TLParamsLocked", 0) } catch (_: Exception) { }
+        stream.drain()
+        log("Streaming stopped")
+    }
+
+    private fun grabLoop() {
+        var misses = 0
+        val times = ArrayDeque<Long>()
+        var seenGen = -1L
+        var settleLeft = 0
+        while (streaming) {
+            val raw = try {
+                stream.readFrame(2000)
+            } catch (e: Exception) {
+                lastError = e.message
+                null
+            }
+            if (raw == null) {
+                misses++
+                if (misses == 5) lastError = stream.lastProblem ?: "No pictures from the camera"
+                continue
+            }
+            misses = 0
+            lastError = null
+            val n = raw.width * raw.height
+            if (n <= 0) continue
+            var buf = pool.poll()
+            if (buf == null || buf.size != n) buf = ShortArray(n)
+            if (!unpackTo12(raw.pixelFormat, raw.data, raw.validBytes, raw.width, raw.height, buf)) {
+                lastError = "The camera sends ${Pfnc.name(raw.pixelFormat)}, which the app cannot read"
+                continue
+            }
+            val a = applied
+            if (a.gen != seenGen) { seenGen = a.gen; settleLeft = 3 }
+            val settle = settleLeft > 0
+            if (settle) settleLeft--
+            val s = a.settings
+            val f = Frame(raw.width, raw.height, buf, s.exposureUs, if (s.gainDb.isNaN()) 0.0 else s.gainDb,
+                Pfnc.name(raw.pixelFormat), raw.blockId, System.currentTimeMillis(), settle) { b -> pool.offer(b) }
+            latestRef.getAndSet(f)?.release()
+            val now = System.currentTimeMillis()
+            times.addLast(now)
+            while (times.size > 1 && now - times.first() > 2000) times.removeFirst()
+            fps = if (times.size >= 2) (times.size - 1) * 1000.0 / (now - times.first()).coerceAtLeast(1) else 0.0
+        }
+        latestRef.getAndSet(null)?.release()
+    }
+
+    /** The newest frame, acquired for the caller (call [Frame.release] when done), or null. */
+    fun latest(): Frame? {
+        while (true) {
+            val f = latestRef.get() ?: return null
+            f.acquire()
+            if (latestRef.get() === f) return f
+            f.release()          // replaced meanwhile; try the newer one
+        }
+    }
+
+    fun close() {
+        try { stop() } catch (_: Exception) { }
+        link.close()
+    }
+
+    companion object {
+        /** gain in dB -> multiplicative factor */
+        fun gainFactor(db: Double) = 10.0.pow(db / 20.0)
+        fun gainDb(factor: Double) = 20.0 * log10(factor)
+        fun nearlyEqual(a: Double, b: Double, rel: Double = 1e-4) = abs(a - b) <= rel * maxOf(abs(a), abs(b), 1.0)
+    }
+}
