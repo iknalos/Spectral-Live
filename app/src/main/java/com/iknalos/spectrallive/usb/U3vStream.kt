@@ -60,6 +60,8 @@ class U3vStream(
         val READ_PLANS = listOf(256 * 1024 to 32, 128 * 1024 to 48, 64 * 1024 to 64, 16 * 1024 to 128)
         /** fewer waiting reads than this is not enough to keep up: try a smaller size instead */
         const val MIN_WAITING = 8
+        /** empty reads in a row that mean the pipe failed (a real camera sends at most one between transfers) */
+        const val STUCK_EMPTY_RUN = 64
 
         private fun align(v: Long, a: Int): Long = (v + a - 1) / a * a
     }
@@ -78,6 +80,39 @@ class U3vStream(
     @Volatile var framesOk = 0L; private set
     @Volatile var framesBad = 0L; private set
     @Volatile var lastProblem: String? = null; private set
+
+    // health of the read queue, for Diagnostics and for noticing a stuck pipe
+    @Volatile var readsDone = 0L; private set
+    @Volatile var readsEmpty = 0L; private set
+    @Volatile var quietSeconds = 0L; private set
+    @Volatile var lastDataAt = 0L; private set
+    private var emptyRun = 0
+    /**
+     * Set when the pipe only gives empty reads: a USB read that fails (endpoint halted, transfer
+     * error) comes back from Android as an empty read, with no reason. The caller restarts the stream.
+     */
+    @Volatile var pipeStuck = false; private set
+
+    fun health(): String {
+        val ago = if (lastDataAt == 0L) "never" else "${System.currentTimeMillis() - lastDataAt} ms ago"
+        return "reads finished $readsDone, empty $readsEmpty, 1 s waits with nothing $quietSeconds, last data $ago"
+    }
+
+    /** One finished read from the queue, counted; null on timeout. Flags [pipeStuck] on a run of empty reads. */
+    private fun next(timeoutMs: Int): ByteBuffer? {
+        val c = link.streamNext(timeoutMs)
+        if (c == null) { if (timeoutMs >= 1000) quietSeconds++; return null }
+        c.order(ByteOrder.LITTLE_ENDIAN)
+        readsDone++
+        if (c.remaining() == 0) {
+            readsEmpty++
+            if (++emptyRun >= STUCK_EMPTY_RUN) pipeStuck = true
+        } else {
+            emptyRun = 0
+            lastDataAt = System.currentTimeMillis()
+        }
+        return c
+    }
 
     private val sirm get() = dev.sirmAddress
 
@@ -143,6 +178,8 @@ class U3vStream(
     fun startReading() {
         stopReading()
         stashedLeader = null
+        emptyRun = 0
+        pipeStuck = false
         for ((size, count) in READ_PLANS) {
             val n = link.streamOpen(size, count)
             if (n >= MIN_WAITING || (n > 0 && size == READ_PLANS.last().first)) {
@@ -228,6 +265,7 @@ class U3vStream(
     fun readFrame(timeoutMs: Int): RawFrame? {
         val l = layout ?: throw IllegalStateException("stream not configured")
         if (!reading) throw IllegalStateException("startReading() first")
+        if (pipeStuck) return null          // already reported; waiting for the stream to be restarted
         val packet = link.streamMaxPacket.coerceAtLeast(64)
         // 1. leader (skip anything else until one arrives: re-sync after a hiccup)
         val until = System.currentTimeMillis() + timeoutMs
@@ -242,8 +280,8 @@ class U3vStream(
         } else while (true) {
             val left = (until - System.currentTimeMillis()).toInt()
             if (left <= 0) return null
-            val c = link.streamNext(left) ?: return null
-            c.order(ByteOrder.LITTLE_ENDIAN)
+            val c = next(left) ?: return null
+            if (pipeStuck) return bad("the image pipe failed: only empty USB reads (halted or a transfer error)")
             val m = c.remaining()
             if (m >= 12 && c.getInt(0) == LEADER_MAGIC) {
                 n = minOf(m, leader.size)
@@ -272,10 +310,10 @@ class U3vStream(
         var got = 0
         var tn = 0
         while (true) {
-            val c = link.streamNext(1000)
+            val c = next(1000)
                 ?: return bad(if (got < l.payloadBytes) "image data stopped after $got of ${l.payloadBytes} bytes (nothing for 1 s)"
                               else "no trailer after the image (nothing for 1 s)")
-            c.order(ByteOrder.LITTLE_ENDIAN)
+            if (pipeStuck) return bad("the image pipe failed after $got of ${l.payloadBytes} image bytes: only empty USB reads (halted or a transfer error)")
             val m = c.remaining()
             traceChunk(c, m, packet)
             if (m == 0) continue                                    // empty packet closing a transfer

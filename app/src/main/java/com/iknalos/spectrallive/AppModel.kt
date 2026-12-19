@@ -763,6 +763,10 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             }
             appendLine("Frames received ${s.framesOk}, broken ${s.framesBad}, skipped while unpacking ${s.dropped}, ${"%.1f".format(s.fps)} fps")
             if (s.readPlan.isNotEmpty()) appendLine("USB reads waiting: ${s.readPlan}")
+            val ago = if (s.lastFrameAt == 0L) "never" else "%.1f s ago".format((System.currentTimeMillis() - s.lastFrameAt) / 1000.0)
+            appendLine("Last picture $ago; stream restarts ${s.restarts}; reader ${s.readerState}")
+            appendLine("Image pipe: ${s.streamHealth}")
+            s.lastError?.let { appendLine("Shown problem: $it") }
             s.lastStreamProblem?.let { appendLine("Last stream problem: $it") }
             appendLine("Control transactions ${s.device.transactions}, retries ${s.device.retries}")
             appendLine()

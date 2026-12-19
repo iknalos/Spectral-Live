@@ -33,6 +33,10 @@ class FakeU3vCamera(
     private val dartLock: Boolean = false,
     /** send an empty packet (ZLP) after every image transfer that ends on a whole packet */
     private val zlpAfterFull: Boolean = false,
+    /** once, right after this frame's leader: the image pipe halts; reads come back empty until the halt is cleared */
+    private val haltAtFrame: Long = -1,
+    /** once, at this frame: the camera goes silent (no halt) until acquisition is started again */
+    private val silentAtFrame: Long = -1,
 ) : UsbLink {
 
     companion object {
@@ -313,7 +317,7 @@ class FakeU3vCamera(
             R_WMAX, R_HMAX -> return 0x8004
             R_EXPRAW -> if (u32(R_EXPAUTO) != 0L) return 0x8006
             R_GAIN -> if (u32(R_GAINAUTO) != 0L) return 0x8006
-            R_ACQSTART -> { if (v == 1L) { acquiring = true; stream.clear(); streamPos = 0 }; return 0 }
+            R_ACQSTART -> { if (v == 1L) { acquiring = true; silent = false; stream.clear(); streamPos = 0 }; return 0 }
             R_ACQSTOP -> { if (v == 1L) acquiring = false; return 0 }
             SIRM + 0x18, SIRM + 0x1C, SIRM + 0x20, SIRM + 0x24, SIRM + 0x28, SIRM + 0x2C -> if (siEnabled()) return 0x800F
             SIRM + 0x04 -> if (v and 1L == 0L) { stream.clear(); streamPos = 0 }
@@ -344,6 +348,7 @@ class FakeU3vCamera(
         val h = height
         val pf = pixelFormat
         val n = frameNo++
+        if (n == silentAtFrame && !silenceDone) { silenceDone = true; silent = true; return }
         val img = ByteArray(payloadBytes().toInt())
         val ib = ByteBuffer.wrap(img).order(ByteOrder.LITTLE_ENDIAN)
         val ox = u32(R_OFFX).toInt()
@@ -371,6 +376,7 @@ class FakeU3vCamera(
         leader.putInt(0x4C563355).putShort(0).putShort(52).putLong(blockId).putShort(0).putShort(1)
             .putLong(1_000_000L * n).putInt(pf).putInt(w).putInt(h).putInt(ox).putInt(oy).putShort(0).putShort(0)
         stream.addLast(leader.array())
+        if (n == haltAtFrame && !haltDone) { haltDone = true; stream.addLast(haltMark) }
         val size = u32(SIRM + 0x1C).toInt()
         val count = u32(SIRM + 0x20).toInt()
         val final1 = u32(SIRM + 0x24).toInt()
@@ -398,8 +404,16 @@ class FakeU3vCamera(
     override fun streamIn(buf: ByteArray, offset: Int, len: Int, timeoutMs: Int): Int {
         // the real dart's buffer overflows in the gap between two such reads while it streams
         if (siEnabled() && acquiring) syncReadsWhileStreaming++
-        return take(buf, offset, len, timeoutMs)
+        return take(buf, offset, len, timeoutMs, queued = false)
     }
+
+    private val haltMark = ByteArray(1)
+    private var haltDone = false
+    private var silenceDone = false
+    @Volatile private var halted = false
+    @Volatile private var silent = false
+    /** halts the driver cleared on the stream pipe */
+    @Volatile var haltsCleared = 0; private set
 
     /** single synchronous reads made while the camera was streaming (the real dart drops pictures then) */
     @Volatile var syncReadsWhileStreaming = 0; private set
@@ -418,15 +432,18 @@ class FakeU3vCamera(
     override fun streamNext(timeoutMs: Int): ByteBuffer? {
         check(reqSize > 0) { "streamNext without streamOpen" }
         if (closed) throw IllegalStateException("closed")
-        val n = take(reqBuf, 0, reqSize, timeoutMs)
+        val n = take(reqBuf, 0, reqSize, timeoutMs, queued = true)
         return if (n < 0) null else ByteBuffer.wrap(reqBuf, 0, n).slice()
     }
 
     override fun streamClose() { reqSize = 0 }
 
-    private fun take(buf: ByteArray, offset: Int, len: Int, timeoutMs: Int): Int {
+    private fun take(buf: ByteArray, offset: Int, len: Int, timeoutMs: Int, queued: Boolean): Int {
         if (closed) return -1
         if (!(siEnabled() && acquiring)) { Thread.sleep(minOf(timeoutMs, 5).toLong()); return -1 }
+        // a halted pipe fails every read at once: Android hands a queued one back empty, with no reason
+        if (halted) { Thread.sleep(0, 50_000); return if (queued) 0 else -1 }
+        if (silent) { Thread.sleep(minOf(timeoutMs, 5).toLong()); return -1 }
         // Real USB bulk behaviour: a request takes whole 1024-byte packets from the camera's data and
         // may end inside one of the camera's transfers (the rest waits for the next request); a short
         // last packet ends the request; a request that is not a whole number of packets and is
@@ -436,6 +453,7 @@ class FakeU3vCamera(
         var zlp = false
         while (n < len) {
             val c = stream.peekFirst() ?: break
+            if (c === haltMark) { halted = true; stream.clear(); streamPos = 0; break }
             if (c.isEmpty()) { stream.pollFirst(); streamPos = 0; zlp = true; break }   // empty packet ends the request
             if (streamPos == 0) {
                 val maxLeader = u32(SIRM + 0x18).toInt()
@@ -470,7 +488,10 @@ class FakeU3vCamera(
     /** stream pieces handed out, for tests */
     var reads = 0L; private set
 
-    override fun clearStreamHalt() = true
+    override fun clearStreamHalt(): Boolean {
+        if (halted) { halted = false; haltsCleared++ }
+        return true
+    }
     override val streamMaxPacket = 1024
     override val speedName = "USB 3 (SuperSpeed, test)"
     override fun close() { closed = true }

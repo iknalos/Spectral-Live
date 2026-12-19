@@ -244,6 +244,41 @@ class CameraSessionTest {
         assertTrue(log.toString(), log.none { it.startsWith("Broken picture") })
     }
 
+    /** Streams until a frame after [afterBlock] arrives; returns the log. */
+    private fun streamsPast(cam: FakeU3vCamera, afterBlock: Long): List<String> {
+        val log = java.util.Collections.synchronizedList(ArrayList<String>())
+        val s = CameraSession(cam) { log += it }
+        s.open()
+        s.configure(18000.0, null)
+        s.start()
+        try {
+            val f = waitFrame(s, after = afterBlock, ms = 15_000)
+            check(f, cam)
+            f.release()
+            assertTrue("restarts: ${s.restarts}", s.restarts >= 1)
+        } finally {
+            s.stop()
+        }
+        assertEquals("single reads while streaming", 0, cam.syncReadsWhileStreaming)
+        return log
+    }
+
+    @Test
+    fun haltedImagePipeRestartsByItself() {
+        // mid-picture the pipe halts: Android then hands every queued read back empty, no reason
+        val cam = FakeU3vCamera(haltAtFrame = 3)
+        val log = streamsPast(cam, afterBlock = 5)
+        assertTrue(log.toString(), log.any { it.startsWith("Restarting the image stream (the image pipe failed") })
+        assertEquals(1, cam.haltsCleared)
+    }
+
+    @Test
+    fun silentCameraRestartsByItself() {
+        val cam = FakeU3vCamera(silentAtFrame = 3)
+        val log = streamsPast(cam, afterBlock = 5)
+        assertTrue(log.toString(), log.any { it.startsWith("Restarting the image stream (no picture for") })
+    }
+
     @Test
     fun dartLockFlagIsADescriptionVariable() {
         // the dart's TLParamsLocked points to an Integer with its own <Value> ("nAF13"): writable
