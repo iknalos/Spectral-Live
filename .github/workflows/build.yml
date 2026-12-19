@@ -82,7 +82,7 @@ jobs:
           retention-days: 3       # only hands the APK to the release job; the release keeps it
 
   device-test:
-    name: Emulator: ONNX on Android, app start, update in place
+    name: "Emulator: ONNX on Android, app start, update in place"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
