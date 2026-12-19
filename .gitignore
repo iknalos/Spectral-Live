@@ -19,3 +19,5 @@ exported_models/
 # python exporter caches
 __pycache__/
 *.pyc
+# the real camera's description (Basler's file) stays on this PC
+real_camera/
