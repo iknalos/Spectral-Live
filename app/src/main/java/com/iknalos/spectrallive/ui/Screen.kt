@@ -377,7 +377,7 @@ private fun PreviewCard(vm: AppModel, openPicture: () -> Unit) {
                     // each saturated pixel costs its tile; a few are skipped like on the PC, many mean too much light
                     val many = model != null && bs > model.nTiles / 20
                     Text(
-                        "Model box: brightest %,d of %,d · ".format(p.boxBrightest, full) + when {
+                        "This picture, model box: brightest %,d of %,d · ".format(p.boxBrightest, full) + when {
                             bs == 0 -> "no saturated pixels"
                             many -> "%,d saturated pixels: lower the exposure".format(bs)
                             else -> "%,d saturated pixels (their tiles are skipped)".format(bs)
@@ -385,12 +385,12 @@ private fun PreviewCard(vm: AppModel, openPicture: () -> Unit) {
                         color = when { bs == 0 -> Palette.text; many -> Palette.red; else -> Palette.amber }, fontSize = 13.sp,
                     )
                     val rest = p.saturatedPixels
-                    if (rest > 0) Text("Shown area: %,d saturated pixels (reflections outside the box are fine)".format(rest),
+                    if (rest > 0) Text("This picture, shown area: %,d saturated pixels (reflections outside the box are fine)".format(rest),
                         color = Palette.muted, fontSize = 12.sp)
                 } else {
                     val sat = p.saturatedPixels
                     Text(
-                        "Brightest %,d of %,d · ".format(p.brightest, full) + if (sat == 0) "no saturated pixels" else "%,d saturated pixels".format(sat),
+                        "This picture: brightest %,d of %,d · ".format(p.brightest, full) + if (sat == 0) "no saturated pixels" else "%,d saturated pixels".format(sat),
                         color = if (sat > 0) Palette.amber else Palette.muted, fontSize = 13.sp,
                     )
                 }

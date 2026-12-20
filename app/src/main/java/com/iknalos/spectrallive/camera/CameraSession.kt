@@ -406,6 +406,9 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         // 1. the camera stops sending while the reader still takes the reads (as pylon/GenTL do:
         //    acquisition off first, host side after). Cancelling the reads first left the camera
         //    sending into a pipe with no read waiting.
+        // a failed image pipe first gets halted, so the camera drops the cut picture instead of
+        // holding AcquisitionStop until it could send it
+        if (answering && stream.pipeStuck) link.haltStream()
         if (answering) try { if (has("AcquisitionStop")) nodes.execute("AcquisitionStop") } catch (e: Exception) { log("Stop: ${e.message}") }
         // 2. the threads end (an older run's threads see the new generation and end too)
         streaming = false
@@ -558,11 +561,25 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
             log("Restarting the image stream ($why; ${stream.health()})")
             lastError = "Restarting the camera stream ($why)"
             try {
-                // throws if the camera does not answer: then nothing else would get through either
-                if (has("AcquisitionStop")) nodes.execute("AcquisitionStop")
+                if (halted) {
+                    // The camera still owes the rest of the cut picture, and it held AcquisitionStop
+                    // until it could send it: the real dart stopped answering like this. Halting its
+                    // image pipe first makes it drop that picture (USB3 Vision); the reads are still
+                    // waiting, so the phone's side sees the halt as well.
+                    log("  image pipe halted on the camera: ${yesNo(link.haltStream())}")
+                }
+                // throws if the camera does not answer even after the resets
+                val level = stopAcquisitionRecovering(halted)
                 stream.disable()
                 stream.stopReading()
-                val cleared = if (halted) link.clearStreamHalt() else null
+                // both sides of the image pipe back to a clean start (halt cleared, sequence 0)
+                val reset = if (halted || level > 0) link.resetStreamPipe() else null
+                if (level >= 2) {
+                    // after a configuration reset: stream sizes written again, settings read back so
+                    // pictures keep carrying the exposure and gain the camera really uses
+                    stream.configure()
+                    bump(readBack(settings.problems))
+                }
                 stream.drain()
                 stream.enable()
                 stream.startReading()
@@ -570,7 +587,7 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
                 quietFrom = System.currentTimeMillis()
                 restartFailures = 0
                 lastError = null
-                log("  stream restarted" + (cleared?.let { " (halt cleared: ${if (it) "yes" else "no"})" } ?: ""))
+                log("  stream restarted" + (reset?.let { " (image pipe reset: ${yesNo(it)})" } ?: ""))
                 return true
             } catch (e: Exception) {
                 stream.stopReading()
@@ -589,6 +606,36 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         } finally {
             lock.unlock()
         }
+    }
+
+    private fun yesNo(b: Boolean) = if (b) "yes" else "no"
+
+    private fun notAnswering(e: Exception) = (e.message ?: "").contains("did not answer")
+
+    /**
+     * AcquisitionStop, with resets while the camera does not take it: (1) image pipe halted (if
+     * not done already) and control pipe reset, one more try; (2) the USB configuration reset, one
+     * more try. Returns the level that worked (0 = none needed); throws if nothing got through.
+     */
+    private fun stopAcquisitionRecovering(imageHalted: Boolean): Int {
+        if (!has("AcquisitionStop")) return 0
+        try { nodes.execute("AcquisitionStop"); return 0 } catch (e: Exception) {
+            if (!notAnswering(e)) throw e
+            log("  AcquisitionStop: ${e.message}")
+        }
+        log("  pipes: ${link.pipeStatus().ifEmpty { "status unknown" }}")
+        if (!imageHalted) log("  image pipe halted on the camera: ${yesNo(link.haltStream())}")
+        log("  control pipe reset: ${yesNo(device.recoverControl())}")
+        try { nodes.execute("AcquisitionStop"); return 1 } catch (e: Exception) {
+            if (!notAnswering(e)) throw e
+            log("  AcquisitionStop: ${e.message}")
+        }
+        stream.stopReading()
+        log("  USB configuration reset: ${yesNo(link.resetConfiguration())}")
+        device.recoverControl()
+        log("  pipes: ${link.pipeStatus().ifEmpty { "status unknown" }}")
+        nodes.execute("AcquisitionStop")
+        return 2
     }
 
     private fun recycle(buf: ByteArray) {

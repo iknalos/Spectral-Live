@@ -129,6 +129,25 @@ class U3vDevice(private val link: UsbLink, private val log: (String) -> Unit = {
      */
     @Volatile private var silentUntil = 0L
 
+    /** Reads answers still waiting on the control pipe (late answers to tries given up on); returns how many. */
+    private fun drainAcks(): Int {
+        val buf = ByteArray(maxAck.coerceAtLeast(64))
+        var n = 0
+        while (n < 16 && link.controlIn(buf, buf.size, 20) >= 0) n++
+        return n
+    }
+
+    /**
+     * After the image pipe was halted or the USB configuration reset: the control pipe reset, old
+     * answers read, and the not-answering window ended, so the next request really asks the camera.
+     */
+    fun recoverControl(): Boolean = synchronized(lock) {
+        val ok = link.resetControlPipe()
+        drainAcks()
+        silentUntil = 0L
+        ok
+    }
+
     /** Asks the camera one thing once (its GenCP version), ignoring the not-answering window: true if it answered. */
     fun probe(): Boolean = try {
         transact(READMEM_CMD, ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN).putLong(0).putShort(0).putShort(4).array(),
@@ -142,8 +161,17 @@ class U3vDevice(private val link: UsbLink, private val log: (String) -> Unit = {
             throw U3vException("Camera did not answer ${what()}: it is not answering (no answer to the last request)")
         var lastError = "no answer"
         val ack = ByteArray(maxAck.coerceAtLeast(64))
+        var pipeReset = false
         repeat(tries) { attempt ->
             if (attempt > 0) retries++
+            if (lastError.startsWith("sending failed") && !pipeReset) {
+                // the camera would not take the request: its control pipe may be halted, or an
+                // answer to an earlier try may still be waiting to be read
+                pipeReset = true
+                val ok = link.resetControlPipe()
+                val left = drainAcks()
+                log("  control pipe reset: ${if (ok) "yes" else "no"}" + if (left > 0) ", $left old answers read" else "")
+            }
             val id = nextId()
             val pkt = ByteBuffer.allocate(HEADER + scd.size).order(ByteOrder.LITTLE_ENDIAN)
             pkt.putInt(MAGIC_CMD)
@@ -155,6 +183,7 @@ class U3vDevice(private val link: UsbLink, private val log: (String) -> Unit = {
             val sent = link.controlOut(pkt.array(), pkt.capacity(), 1000)
             if (sent != pkt.capacity()) {
                 lastError = "sending failed ($sent)"
+                log("Try ${attempt + 1} of $tries, ${what()}: $lastError")
                 return@repeat
             }
             transactions++

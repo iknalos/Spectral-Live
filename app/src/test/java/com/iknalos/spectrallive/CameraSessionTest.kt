@@ -314,6 +314,43 @@ class CameraSessionTest {
     }
 
     @Test
+    fun cameraOwingACutPictureNeverGetsAcquisitionStopBeforeTheHalt() {
+        // the real dart's freeze: a cut picture, the pipe fails, and the camera would hold an
+        // AcquisitionStop (then take nothing) until it could send the rest of that picture
+        val cam = FakeU3vCamera(sensorWidth = 1024, sensorHeight = 1100, stuckStopAtFrame = 3)
+        val log = streamsPast(cam, afterBlock = 6)
+        assertEquals("AcquisitionStops held: $log", 0, cam.commandsHeld)
+        assertTrue(log.toString(), log.any { it.contains("image pipe halted on the camera: yes") })
+        assertTrue(log.toString(), log.any { it.contains("stream restarted (image pipe reset: yes)") })
+        assertEquals(0, cam.configResets)
+    }
+
+    @Test
+    fun cameraThatOnlyAConfigurationResetFreesStreamsAgain() {
+        // halting the image pipe does not free this one: the control pipe reset, then the USB
+        // configuration reset; streaming must come back without unplugging
+        val cam = FakeU3vCamera(sensorWidth = 1024, sensorHeight = 1100, stuckStopAtFrame = 3, stuckNeedsConfigReset = true)
+        val log = java.util.Collections.synchronizedList(ArrayList<String>())
+        val s = CameraSession(cam) { log += it }
+        s.open()
+        s.configure(18000.0, null)
+        s.start()
+        try {
+            val f = waitFrame(s, after = 6, ms = 20_000)
+            check(f, cam)
+            f.release()
+            assertFalse(s.cameraNotAnswering)
+            assertEquals(18000.0, f.exposureUs, 0.5)
+        } finally {
+            s.stop()
+        }
+        assertEquals(1, cam.configResets)
+        assertTrue(log.toString(), log.any { it.contains("USB configuration reset: yes") })
+        assertTrue(log.toString(), log.any { it.contains("pipes: control out ok") })
+        assertEquals("single reads while streaming", 0, cam.syncReadsWhileStreaming)
+    }
+
+    @Test
     fun silentCameraRestartsByItself() {
         val cam = FakeU3vCamera(silentAtFrame = 3)
         val log = streamsPast(cam, afterBlock = 5)

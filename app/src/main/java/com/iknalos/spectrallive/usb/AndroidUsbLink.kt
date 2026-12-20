@@ -139,10 +139,43 @@ class AndroidUsbLink(manager: UsbManager, val device: UsbDevice) : UsbLink {
         waiting = 0
     }
 
-    override fun clearStreamHalt(): Boolean {
-        // standard CLEAR_FEATURE(ENDPOINT_HALT) to the stream endpoint
-        val r = conn.controlTransfer(0x02, 0x01, 0, streamEp.address, null, 0, 1000)
-        return r >= 0
+    /** a standard endpoint request over endpoint 0: CLEAR_FEATURE (1) or SET_FEATURE (3) of ENDPOINT_HALT */
+    private fun haltFeature(request: Int, ep: UsbEndpoint): Boolean =
+        conn.controlTransfer(0x02, request, 0, ep.address, null, 0, 1000) >= 0
+
+    override fun clearStreamHalt(): Boolean = haltFeature(0x01, streamEp)
+
+    override fun haltStream(): Boolean = haltFeature(0x03, streamEp)
+
+    // SET_INTERFACE makes Linux reset the pipes on the phone's side as well (a bare CLEAR_FEATURE
+    // only resets the camera's side); a camera that refuses SET_INTERFACE for a one-setting
+    // interface gets the halts cleared on both sides by the kernel instead
+    override fun resetStreamPipe(): Boolean = synchronized(streamLock) {
+        closeRequests()
+        conn.setInterface(streamIf) || clearStreamHalt()
+    }
+
+    override fun resetControlPipe(): Boolean =
+        conn.setInterface(ctrlIf) || (haltFeature(0x01, ctrlOut) and haltFeature(0x01, ctrlIn))
+
+    override fun resetConfiguration(): Boolean {
+        synchronized(streamLock) { closeRequests() }
+        // Linux refuses SET_CONFIGURATION while an interface is claimed; with the same configuration
+        // it resets the device's pipes and interfaces without unplugging it
+        try { conn.releaseInterface(streamIf) } catch (_: Exception) { }
+        try { conn.releaseInterface(ctrlIf) } catch (_: Exception) { }
+        val set = try { device.configurationCount > 0 && conn.setConfiguration(device.getConfiguration(0)) } catch (_: Exception) { false }
+        val claimed = conn.claimInterface(ctrlIf, true) and conn.claimInterface(streamIf, true)
+        return set && claimed
+    }
+
+    override fun pipeStatus(): String {
+        fun status(ep: UsbEndpoint): String {
+            val b = ByteArray(2)
+            val n = conn.controlTransfer(0x82, 0x00, 0, ep.address, b, 2, 500)
+            return if (n < 2) "no answer ($n)" else if (b[0].toInt() and 1 != 0) "HALTED" else "ok"
+        }
+        return "control out ${status(ctrlOut)}, control in ${status(ctrlIn)}, image ${status(streamEp)}"
     }
 
     override val streamMaxPacket: Int get() = streamEp.maxPacketSize

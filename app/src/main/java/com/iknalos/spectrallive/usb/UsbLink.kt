@@ -41,6 +41,31 @@ interface UsbLink {
     /** Clears a halt (stall) on the stream pipe; returns true if the camera accepted it. */
     fun clearStreamHalt(): Boolean
 
+    /**
+     * SET_FEATURE(ENDPOINT_HALT) on the stream pipe: the camera stops sending and drops the
+     * picture it was in the middle of (USB3 Vision). Send it while reads are still waiting, so the
+     * phone sees the halt too. True if the camera took it.
+     */
+    fun haltStream(): Boolean = false
+
+    /**
+     * Resets the stream pipe on both sides (halt cleared, USB sequence numbers back to 0) with
+     * SET_INTERFACE; falls back to [clearStreamHalt]. Call with no reads waiting.
+     */
+    fun resetStreamPipe(): Boolean = clearStreamHalt()
+
+    /** The same reset for the two control pipes. True if it went through. */
+    fun resetControlPipe(): Boolean = false
+
+    /**
+     * The strongest reset an app can do without unplugging: interfaces released, SET_CONFIGURATION
+     * (the camera resets all its pipes), interfaces claimed again. Cancels the stream reads.
+     */
+    fun resetConfiguration(): Boolean = false
+
+    /** GET_STATUS of each pipe, asked over USB endpoint 0, for the log: "control out ok, ..., image HALTED". */
+    fun pipeStatus(): String = ""
+
     /** Largest packet on the stream pipe (1024 on USB 3 SuperSpeed, 512 on USB 2). */
     val streamMaxPacket: Int
 

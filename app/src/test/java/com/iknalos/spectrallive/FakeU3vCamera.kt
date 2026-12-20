@@ -44,6 +44,15 @@ class FakeU3vCamera(
     private val cutAtFrame: Long = -1,
     /** at this frame the camera freezes: the image pipe halts and the control pipe takes nothing ("sending failed") */
     private val freezeAtFrame: Long = -1,
+    /**
+     * The real dart's freeze as its log shows it: once, at this frame, the picture is cut after
+     * 128 KB and the image pipe fails; the camera still owes the rest of that picture, so an
+     * AcquisitionStop gets no answer and then the control pipe takes nothing ("sending failed").
+     * Halting the image pipe (SET_FEATURE) makes it drop the picture and answer.
+     */
+    private val stuckStopAtFrame: Long = -1,
+    /** with [stuckStopAtFrame]: only a USB configuration reset frees it (halting the image pipe does not) */
+    private val stuckNeedsConfigReset: Boolean = false,
 ) : UsbLink {
 
     companion object {
@@ -271,6 +280,7 @@ class FakeU3vCamera(
     override fun controlOut(data: ByteArray, len: Int, timeoutMs: Int): Int {
         if (closed) return -1
         if (frozen) { Thread.sleep(30); return -1 }       // the real one waits out the timeout first
+        if (commandHeld) { Thread.sleep(30); return -1 }  // still busy with the held AcquisitionStop
         val b = ByteBuffer.wrap(data, 0, len).order(ByteOrder.LITTLE_ENDIAN)
         require(b.int == 0x43563355) { "bad command prefix" }
         val flags = b.short.toInt() and 0xFFFF
@@ -299,6 +309,11 @@ class FakeU3vCamera(
                 val addr = b.long
                 val n = scdLen - 8
                 val payload = ByteArray(n).also { b.get(it) }
+                if (addr == R_ACQSTOP && owing) {
+                    // waits to finish the picture it can no longer send: no answer
+                    commandHeld = true; heldId = id; commandsHeld++
+                    return len
+                }
                 val status = write(addr, payload)
                 if (status != 0) refusals += "write 0x%X refused 0x%04X".format(addr, status)
                 ack(status, 0x0803, id, ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putShort(0).putShort(if (status == 0) n.toShort() else 0).array())
@@ -386,6 +401,13 @@ class FakeU3vCamera(
         stream.addLast(leader.array())
         if (n == haltAtFrame && !haltDone) { haltDone = true; stream.addLast(haltMark) }
         if (n == freezeAtFrame) { frozen = true; stream.addLast(haltMark) }
+        if (n == stuckStopAtFrame && !stuckDone) {
+            stuckDone = true
+            owing = true
+            stream.addLast(img.copyOfRange(0, minOf(img.size, 128 * 1024)))
+            stream.addLast(haltMark)
+            return
+        }
         if (n == cutAtFrame && !cutDone) {
             cutDone = true
             val img0 = img.copyOfRange(0, minOf(img.size, 128 * 1024))
@@ -514,6 +536,56 @@ class FakeU3vCamera(
         if (halted) { halted = false; haltsCleared++ }
         return true
     }
+
+    private var stuckDone = false
+    /** the camera still has to send the rest of a cut picture */
+    @Volatile private var owing = false
+    /** an AcquisitionStop it took but does not answer; nothing else gets in meanwhile */
+    @Volatile private var commandHeld = false
+    private var heldId = 0
+    /** AcquisitionStops the camera held (the order the driver must avoid) */
+    @Volatile var commandsHeld = 0; private set
+    @Volatile var haltRequests = 0; private set
+    @Volatile var configResets = 0; private set
+
+    private fun releaseHeld() {
+        owing = false
+        if (commandHeld) {
+            commandHeld = false
+            acquiring = false
+            ack(0, 0x0803, heldId, ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putShort(0).putShort(4).array())
+        }
+    }
+
+    override fun haltStream(): Boolean {
+        if (frozen || closed) return false
+        haltRequests++
+        halted = true; stream.clear(); streamPos = 0
+        if (owing && !stuckNeedsConfigReset) releaseHeld()
+        return true
+    }
+
+    override fun resetStreamPipe(): Boolean = clearStreamHalt()
+
+    override fun resetControlPipe(): Boolean = !frozen && !closed
+
+    override fun resetConfiguration(): Boolean {
+        if (frozen || closed) return false
+        configResets++
+        owing = false
+        commandHeld = false
+        acks.clear()
+        halted = false
+        acquiring = false
+        stream.clear(); streamPos = 0
+        bb.putInt((SIRM + 0x04).toInt(), 0)              // stream off
+        reqSize = 0
+        return true
+    }
+
+    override fun pipeStatus(): String =
+        if (frozen) "control out no answer (-1), control in no answer (-1), image no answer (-1)"
+        else "control out ok, control in ok, image ${if (halted) "HALTED" else "ok"}"
     override val streamMaxPacket = 1024
     override val speedName = "USB 3 (SuperSpeed, test)"
     override fun close() { closed = true }
