@@ -273,6 +273,47 @@ class CameraSessionTest {
     }
 
     @Test
+    fun pictureCutShortRecoversAtTheNextPictureWithoutARestart() {
+        // what the real dart does: 128 KB of a picture, empty packets, then the next picture's leader
+        val cam = FakeU3vCamera(sensorWidth = 1024, sensorHeight = 1100, cutAtFrame = 2)
+        val log = java.util.Collections.synchronizedList(ArrayList<String>())
+        val s = CameraSession(cam) { log += it }
+        s.open()
+        s.configure(18000.0, null)
+        s.start()
+        try {
+            val f = waitFrame(s, after = 4, ms = 10_000)
+            check(f, cam)
+            f.release()
+            assertEquals("restarts", 0, s.restarts)
+            assertEquals(1L, s.framesBad)
+        } finally {
+            s.stop()
+        }
+        assertTrue(log.toString(), log.any { "cut the picture short at 131072" in it && "empty reads" in it })
+    }
+
+    @Test
+    fun frozenCameraIsReportedAndNothingWaitsOnIt() {
+        val cam = FakeU3vCamera(freezeAtFrame = 3)
+        val log = java.util.Collections.synchronizedList(ArrayList<String>())
+        val s = CameraSession(cam) { log += it }
+        s.open()
+        s.configure(18000.0, null)
+        s.start()
+        val until = System.currentTimeMillis() + 20_000
+        while (!s.cameraNotAnswering && System.currentTimeMillis() < until) Thread.sleep(50)
+        assertTrue("never noticed: $log", s.cameraNotAnswering)
+        assertEquals(com.iknalos.spectrallive.camera.NOT_ANSWERING, s.lastError)
+        // Diagnostics and stopping must not wait out the frozen camera's timeouts
+        val t0 = System.currentTimeMillis()
+        s.describeAll(System.currentTimeMillis() + 3000)
+        s.stop()
+        assertTrue("took ${System.currentTimeMillis() - t0} ms", System.currentTimeMillis() - t0 < 2500)
+        assertFalse(s.streaming)
+    }
+
+    @Test
     fun silentCameraRestartsByItself() {
         val cam = FakeU3vCamera(silentAtFrame = 3)
         val log = streamsPast(cam, afterBlock = 5)

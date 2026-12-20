@@ -37,6 +37,13 @@ class FakeU3vCamera(
     private val haltAtFrame: Long = -1,
     /** once, at this frame: the camera goes silent (no halt) until acquisition is started again */
     private val silentAtFrame: Long = -1,
+    /**
+     * Like the real dart: at this frame (once) the picture is cut short after 128 KB, a run of
+     * empty packets follows, then the next picture as usual.
+     */
+    private val cutAtFrame: Long = -1,
+    /** at this frame the camera freezes: the image pipe halts and the control pipe takes nothing ("sending failed") */
+    private val freezeAtFrame: Long = -1,
 ) : UsbLink {
 
     companion object {
@@ -263,6 +270,7 @@ class FakeU3vCamera(
 
     override fun controlOut(data: ByteArray, len: Int, timeoutMs: Int): Int {
         if (closed) return -1
+        if (frozen) { Thread.sleep(30); return -1 }       // the real one waits out the timeout first
         val b = ByteBuffer.wrap(data, 0, len).order(ByteOrder.LITTLE_ENDIAN)
         require(b.int == 0x43563355) { "bad command prefix" }
         val flags = b.short.toInt() and 0xFFFF
@@ -377,6 +385,14 @@ class FakeU3vCamera(
             .putLong(1_000_000L * n).putInt(pf).putInt(w).putInt(h).putInt(ox).putInt(oy).putShort(0).putShort(0)
         stream.addLast(leader.array())
         if (n == haltAtFrame && !haltDone) { haltDone = true; stream.addLast(haltMark) }
+        if (n == freezeAtFrame) { frozen = true; stream.addLast(haltMark) }
+        if (n == cutAtFrame && !cutDone) {
+            cutDone = true
+            val img0 = img.copyOfRange(0, minOf(img.size, 128 * 1024))
+            stream.addLast(img0)
+            repeat(200) { stream.addLast(ByteArray(0)) }
+            return
+        }
         val size = u32(SIRM + 0x1C).toInt()
         val count = u32(SIRM + 0x20).toInt()
         val final1 = u32(SIRM + 0x24).toInt()
@@ -409,6 +425,9 @@ class FakeU3vCamera(
 
     private val haltMark = ByteArray(1)
     private var haltDone = false
+    private var cutDone = false
+    /** frozen: nothing gets through any more (only unplugging would help) */
+    @Volatile var frozen = false; private set
     private var silenceDone = false
     @Volatile private var halted = false
     @Volatile private var silent = false
@@ -440,7 +459,9 @@ class FakeU3vCamera(
 
     private fun take(buf: ByteArray, offset: Int, len: Int, timeoutMs: Int, queued: Boolean): Int {
         if (closed) return -1
-        if (!(siEnabled() && acquiring)) { Thread.sleep(minOf(timeoutMs, 5).toLong()); return -1 }
+        // like a real camera, AcquisitionStop ends at the end of the picture being sent (SFNC):
+        // what is already queued still goes out, no new picture starts
+        if (!siEnabled() || (!acquiring && stream.isEmpty())) { Thread.sleep(minOf(timeoutMs, 5).toLong()); return -1 }
         // a halted pipe fails every read at once: Android hands a queued one back empty, with no reason
         if (halted) { Thread.sleep(0, 50_000); return if (queued) 0 else -1 }
         if (silent) { Thread.sleep(minOf(timeoutMs, 5).toLong()); return -1 }
@@ -448,7 +469,7 @@ class FakeU3vCamera(
         // may end inside one of the camera's transfers (the rest waits for the next request); a short
         // last packet ends the request; a request that is not a whole number of packets and is
         // smaller than what is coming gets "babble" (an error).
-        if (stream.isEmpty()) queueFrame()
+        if (stream.isEmpty() && acquiring) queueFrame()
         var n = 0
         var zlp = false
         while (n < len) {
@@ -489,6 +510,7 @@ class FakeU3vCamera(
     var reads = 0L; private set
 
     override fun clearStreamHalt(): Boolean {
+        if (frozen) return false
         if (halted) { halted = false; haltsCleared++ }
         return true
     }

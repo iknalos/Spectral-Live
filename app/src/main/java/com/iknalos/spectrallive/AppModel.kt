@@ -28,6 +28,7 @@ import com.iknalos.spectrallive.camera.NOT_ANSWERING
 import com.iknalos.spectrallive.io.Pictures
 import com.iknalos.spectrallive.io.ReadingsLog
 import com.iknalos.spectrallive.io.Storage
+import com.iknalos.spectrallive.model.ModelException
 import com.iknalos.spectrallive.model.ModelPackage
 import com.iknalos.spectrallive.model.OnnxEngine
 import com.iknalos.spectrallive.model.ProbabilityEngine
@@ -47,6 +48,9 @@ import com.iknalos.spectrallive.update.Updater
 import com.iknalos.spectrallive.usb.AndroidUsbLink
 import com.iknalos.spectrallive.usb.U3vUsb
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withTimeoutOrNull
@@ -191,7 +195,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                     if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false) || usb.hasPermission(d)) connect(d)
                     else setConn(Conn.ERROR, "Access to the camera was refused. Tap the status to ask again.")
                 }
-                UsbManager.ACTION_USB_DEVICE_ATTACHED -> if (U3vUsb.isU3vCamera(d)) scanForCamera(d)
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> if (U3vUsb.isU3vCamera(d)) onAttached(d)
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> onDetached(d)
             }
         }
@@ -227,7 +231,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     /** From MainActivity: opened by plugging in the camera, or with a model (.zip) / picture (.tiff) from another app. */
     fun onIntent(intent: Intent?) {
         when (intent?.action) {
-            UsbManager.ACTION_USB_DEVICE_ATTACHED -> intent.usbDevice()?.let { scanForCamera(it) }
+            UsbManager.ACTION_USB_DEVICE_ATTACHED -> intent.usbDevice()?.let { if (U3vUsb.isU3vCamera(it)) onAttached(it) }
             Intent.ACTION_VIEW, Intent.ACTION_SEND -> {
                 val uri = intent.data ?: if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 else @Suppress("DEPRECATION") intent.getParcelableExtra(Intent.EXTRA_STREAM)
@@ -243,14 +247,44 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Looks for a USB3 Vision camera and connects (asks Android for access first if needed). */
-    fun scanForCamera(hint: UsbDevice? = null) {
-        if (session != null || conn == Conn.OPENING) return
+    /** the app asked Android for access to the plugged-in camera: automatic scans do not ask again */
+    private var permissionAsked = false
+    /** the user pressed Disconnect: no automatic reconnect until the camera is plugged in again or they tap */
+    private var userDisconnected = false
+    /** a connect is running (main thread only) */
+    private var connecting = false
+
+    /** A camera was plugged in: a fresh start for asking and connecting. */
+    private fun onAttached(d: UsbDevice) {
+        permissionAsked = false
+        userDisconnected = false
+        scanForCamera(d, auto = true)
+    }
+
+    /** The screen came back: reconnect only if nothing stops it (never re-ask a refused permission). */
+    fun onResumed() = scanForCamera(auto = true)
+
+    /**
+     * Looks for a USB3 Vision camera and connects (asks Android for access first if needed).
+     * [auto] scans (screen resumed, camera plugged in) respect Disconnect and do not ask for access
+     * twice; a tap ([auto] false) always tries.
+     */
+    fun scanForCamera(hint: UsbDevice? = null, auto: Boolean = false) {
+        if (session != null || connecting || conn == Conn.OPENING) return
+        if (!auto) { userDisconnected = false; permissionAsked = false }
+        if (auto && userDisconnected) return
         val d = hint?.takeIf { U3vUsb.isU3vCamera(it) } ?: U3vUsb.cameras(usb).firstOrNull()
         if (d == null) {
             if (conn != Conn.ERROR) setConn(Conn.NONE, "No camera")
             return
         }
         if (usb.hasPermission(d)) { connect(d); return }
+        if (auto && permissionAsked) {
+            // the permission dialog closing resumes the screen: asking again here would bring it straight back
+            if (conn != Conn.ERROR) setConn(Conn.NO_PERMISSION, "Allow access to the camera (tap to ask)")
+            return
+        }
+        permissionAsked = true
         setConn(Conn.NO_PERMISSION, "Allow access to the camera")
         val pi = PendingIntent.getBroadcast(
             ctx, 0, Intent(permissionAction).setPackage(ctx.packageName),
@@ -260,7 +294,9 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun connect(d: UsbDevice) {
-        if (session != null) return
+        // the permission answer and a resumed screen can both get here: one connect at a time
+        if (session != null || connecting) return
+        connecting = true
         device = d
         cameraName = U3vUsb.label(d)
         setConn(Conn.OPENING, "Reading the camera…")
@@ -275,26 +311,40 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                     val n = listOf("ExposureTime", "ExposureTimeAbs").firstOrNull { s.nodes.has(it) }
                     if (n != null) s.nodes.floatMin(n) to s.nodes.floatMax(n) else null
                 } catch (_: Exception) { null }
-                session = s
-                withContext(Dispatchers.Main) {
-                    usbSpeed = s.usbSpeed
-                    exposureRange = range
-                    s.info?.let { cameraName = listOf(it.manufacturer, it.model).filter { x -> x.isNotBlank() }.joinToString(" ").ifBlank { cameraName } }
-                    setConn(Conn.NEEDS_EXPOSURE, "Enter the exposure")
-                    exposureDialog = ExposureFor.CAMERA
+                val kept = withContext(Dispatchers.Main) {
+                    connecting = false
+                    // unplugged, or Disconnect pressed, while it was being read: do not bring it back
+                    if (device?.deviceName != d.deviceName || session != null) false else {
+                        session = s
+                        usbSpeed = s.usbSpeed
+                        exposureRange = range
+                        s.info?.let { cameraName = listOf(it.manufacturer, it.model).filter { x -> x.isNotBlank() }.joinToString(" ").ifBlank { cameraName } }
+                        setConn(Conn.NEEDS_EXPOSURE, "Enter the exposure")
+                        exposureDialog = ExposureFor.CAMERA
+                        true
+                    }
+                }
+                if (!kept) {
+                    log("Connection dropped: the camera went away while it was being read")
+                    try { s.close() } catch (_: Exception) { }
                 }
             } catch (e: Exception) {
                 log("Connect failed: ${e.message}")
                 try { link?.close() } catch (_: Exception) { }
-                session = null
                 // "sending failed": the camera takes nothing at all, which only unplugging it fixes
                 val stuck = (e.message ?: "").contains("sending failed")
-                withContext(Dispatchers.Main) { setConn(Conn.ERROR, if (stuck) NOT_ANSWERING else "Camera did not answer: ${e.message}") }
+                withContext(Dispatchers.Main) {
+                    connecting = false
+                    if (device?.deviceName == d.deviceName)
+                        setConn(Conn.ERROR, if (stuck) NOT_ANSWERING else "Camera did not answer: ${e.message}. Tap to try again.")
+                }
             }
         }
     }
 
     private fun onDetached(d: UsbDevice) {
+        permissionAsked = false
+        userDisconnected = false
         if (device?.deviceName != d.deviceName) return
         log("Camera unplugged")
         closeCamera()
@@ -305,6 +355,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         val s = session
         session = null
         device = null
+        pausedInBackground = false
         capture = null
         if (exposureDialog == ExposureFor.CAMERA) exposureDialog = null
         preview = null
@@ -314,8 +365,47 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun disconnect() {
+        userDisconnected = true
         closeCamera()
         setConn(Conn.NONE, "Disconnected (unplug and plug in to connect again)")
+    }
+
+    // ------------------------------------------------------------------ background
+    /** streaming was paused because the app went out of sight */
+    private var pausedInBackground = false
+
+    /**
+     * The app went out of sight (another app, screen off). Without a foreground service Android may
+     * freeze it, and a frozen reader lets the camera overflow; so the stream pauses cleanly and
+     * comes back with the app.
+     */
+    fun onAppHidden() {
+        val s = session ?: return
+        if (!s.streaming) return
+        pausedInBackground = true
+        log("Paused while the app is out of sight")
+        viewModelScope.launch(cam) { try { s.stop() } catch (e: Exception) { log("Pause: ${e.message}") } }
+    }
+
+    fun onAppShown() {
+        if (!pausedInBackground) return
+        pausedInBackground = false
+        val s = session ?: return
+        viewModelScope.launch(cam) {
+            try {
+                s.start()
+                log("Resumed")
+            } catch (e: Exception) {
+                log("Resume failed: ${e.message}")
+                withContext(Dispatchers.Main) {
+                    if (session === s) {
+                        closeCamera()
+                        val stuck = (e.message ?: "").contains("sending failed")
+                        setConn(Conn.ERROR, if (stuck) NOT_ANSWERING else "The camera would not start again: ${e.message}. Tap to try again.")
+                    }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ exposure
@@ -384,8 +474,12 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 log("Start failed: ${e.message}")
                 withContext(Dispatchers.Main) {
-                    if (first) setConn(Conn.ERROR, "The camera would not start: ${e.message}")
-                    else message = "Exposure not changed: ${e.message}"
+                    if (first) {
+                        // close the half-started camera, so tapping the status connects again from scratch
+                        if (session === s) closeCamera()
+                        val stuck = (e.message ?: "").contains("sending failed")
+                        setConn(Conn.ERROR, if (stuck) NOT_ANSWERING else "The camera would not start: ${e.message}. Tap to try again.")
+                    } else message = "Exposure not changed: ${e.message}"
                 }
             }
         }
@@ -414,22 +508,46 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             if (picture != null || s == null || !s.streaming) { delay(150); continue }
+            // show every picture the camera sends (14 a second): look for a new one often, never sleep
+            // a fixed time after drawing one
+            if (s.latestBlock == lastBlock) { delay(8); continue }
             val f = s.latest()
-            if (f == null) { delay(60); continue }
+            if (f == null) { delay(20); continue }
             try {
                 if (f.blockId != lastBlock) {
                     lastBlock = f.blockId
                     val img = makePreview(f.pixels, f.width, f.height)
                     withContext(Dispatchers.Main) { if (session === s && picture == null) preview = img }
+                    previewErrors.ok()
                 }
             } catch (e: Exception) {
-                log("Preview: ${e.message}")
+                previewErrors.fail("Preview: ${e.message}")
             } finally {
                 f.release()
             }
-            delay(90)
         }
     }
+
+    /** Logs a failure that repeats once, with a count when it changes or stops, so the log keeps its history. */
+    private inner class RepeatLog {
+        private var last: String? = null
+        private var repeats = 0
+        fun fail(msg: String) {
+            if (msg == last) { repeats++; return }
+            flush(); log(msg); last = msg
+        }
+        fun ok() { flush(); last = null }
+        private fun flush() { if (repeats > 0) log("  (the same $repeats more times)"); repeats = 0 }
+    }
+    private val previewErrors = RepeatLog()
+    private val readErrors = RepeatLog()
+
+    /** Why this picture cannot be read with model [p] (too small for its boxes), or null. */
+    private fun sizeProblem(p: ModelPackage, shot: Shot): String? =
+        if (shot.width < p.region.x1 || shot.height < p.region.y1 || shot.width < p.box.x1 || shot.height < p.box.y1)
+            "The picture is ${shot.width}×${shot.height} pixels, but this model reads pixels up to " +
+                "${maxOf(p.region.x1, p.box.x1)}×${maxOf(p.region.y1, p.box.y1)}. Use the full sensor."
+        else null
 
     private fun makePreview(px: ShortArray, w: Int, h: Int): PreviewImage {
         val pkg = brain?.pkg
@@ -445,29 +563,45 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     private suspend fun readLoop() {
         var lastBlock = -1L
         var lastRead = 0L
+        var lastNewFrame = System.currentTimeMillis()
+        var stale = false
         while (viewModelScope.isActive) {
             val s = session
             val b = brain
-            if (s == null || !s.streaming || b == null || picture != null) { delay(150); continue }
+            if (s == null || !s.streaming || b == null || picture != null) { delay(150); lastNewFrame = System.currentTimeMillis(); continue }
             val cap = capture
             val interval = (b.pkg.checks.intervalS * 1000).toLong().coerceIn(100, 10_000)
             val now = System.currentTimeMillis()
+            if (s.latestBlock != lastBlock) lastNewFrame = now
+            else if (!stale && now - lastNewFrame > 2 * interval + 1000) {
+                // no new pictures: the last answer must not stay on screen as if it were current
+                stale = true
+                synchronized(brainLock) { if (brain === b) b.reader.clear() }
+                withContext(Dispatchers.Main) {
+                    if (brain === b && picture == null) reading = Reading(State.SETTLING, "No new pictures from the camera…")
+                }
+            }
             if (cap == null && now - lastRead < interval) { delay(30); continue }
             val f = s.latest()
             if (f == null || f.blockId == lastBlock) { f?.release(); delay(30); continue }
             lastBlock = f.blockId
+            stale = false
             try {
                 val shot = f.shot()
+                val tooSmall = sizeProblem(b.pkg, shot)
                 if (cap != null) {
-                    feedCapture(cap, b, shot)
+                    if (tooSmall != null) {
+                        withContext(Dispatchers.Main) { if (capture === cap) { cancelCapture(); alert = "Picture not taken" to tooSmall } }
+                    } else feedCapture(cap, b, shot)
                 } else {
                     lastRead = now
-                    val r = readShot(b, shot)
+                    val r = if (tooSmall != null) Reading(State.ERROR, tooSmall) else readShot(b, shot)
                     withContext(Dispatchers.Main) { if (brain === b && picture == null) publish(r, b) }
                 }
+                readErrors.ok()
             } catch (e: Exception) {
-                log("Reading failed: ${e.message}")
-                withContext(Dispatchers.Main) { reading = Reading(State.ERROR, "Reading failed: ${e.message}") }
+                readErrors.fail("Reading failed: ${e.message}")
+                withContext(Dispatchers.Main) { if (brain === b) reading = Reading(State.ERROR, "Reading failed: ${e.message}") }
             } finally {
                 f.release()
             }
@@ -475,10 +609,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun readShot(b: Brain, shot: Shot): Reading {
-        val p = b.pkg
-        if (shot.width < p.region.x1 || shot.height < p.region.y1 || shot.width < p.box.x1 || shot.height < p.box.y1)
-            return Reading(State.ERROR, "The picture is ${shot.width}×${shot.height} pixels, but this model reads pixels up to " +
-                "${maxOf(p.region.x1, p.box.x1)}×${maxOf(p.region.y1, p.box.y1)}. Use the full sensor.")
+        sizeProblem(b.pkg, shot)?.let { return Reading(State.ERROR, it) }
         synchronized(brainLock) {
             if (brain !== b) return Reading(State.SETTLING, "Model changed…")
             return b.reader.read(shot)
@@ -494,9 +625,10 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun feedCapture(cap: RefCapture, b: Brain, shot: Shot) {
-        val entry = synchronized(brainLock) { if (brain === b) cap.add(shot) else null }
-        withContext(Dispatchers.Main) { refUi = refUi.copy(got = cap.got) }
+        val entry = synchronized(brainLock) { if (brain === b && capture === cap) cap.add(shot) else null }
+        withContext(Dispatchers.Main) { if (capture === cap) refUi = refUi.copy(got = cap.got) }
         if (entry == null) return
+        if (capture !== cap) return            // cancelled while the last frame was being added
         b.refs.add(entry)
         b.reader.clear()
         capture = null
@@ -547,26 +679,42 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             ?.sortedByDescending { it.lastModified() } ?: emptyList()
     }
 
+    /** one model load at a time; a newer request makes older unfinished ones give up */
+    private val modelMutex = Mutex()
+    private val modelGen = AtomicLong(0)
+
     /** Model chosen with the system file picker: copied into the app, checked, then used. */
     fun loadModel(uri: Uri) {
+        val gen = modelGen.incrementAndGet()
         viewModelScope.launch(Dispatchers.IO) {
             withContext(Dispatchers.Main) { modelBusy = "Loading the model…" }
             val name = displayName(uri)?.let(::safeName) ?: "model_${Storage.stamp()}.zip"
-            val tmp = File(modelsDir, ".incoming")
+            val tmp = File(modelsDir, ".incoming_$gen")
+            val target = File(modelsDir, if (name.endsWith(".zip", true)) name else "$name.zip")
+            val previous = File(modelsDir, ".previous_$gen")
             try {
                 ctx.contentResolver.openInputStream(uri)?.use { inp -> tmp.outputStream().use { inp.copyTo(it, 1 shl 16) } }
                     ?: throw IllegalStateException("cannot open the file")
                 ModelPackage.read(tmp.inputStream().buffered(), name)   // refuse wrong files before keeping them
-                val target = File(modelsDir, if (name.endsWith(".zip", true)) name else "$name.zip")
+                // a saved package of the same name is kept aside until the new one has passed its checks
+                val hadPrevious = target.exists() && target.renameTo(previous)
                 if (target.exists()) target.delete()
                 if (!tmp.renameTo(target)) { tmp.copyTo(target, overwrite = true); tmp.delete() }
-                openModelFile(target, quiet = false)
-            } catch (e: Exception) {
+                val ok = openModelFile(target, quiet = false, gen = gen)
+                if (ok == false) {
+                    // a package the phone cannot use (refused self-test, broken model.onnx) is not kept under Saved
+                    target.delete()
+                    if (hadPrevious) previous.renameTo(target)
+                } else previous.delete()
+            } catch (e: Throwable) {
                 tmp.delete()
-                log("Model not loaded: ${e.message}")
+                if (previous.exists() && (!target.exists() || target.delete())) previous.renameTo(target)
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                val why = if (e is OutOfMemoryError) "the file is too big for the phone's memory" else (e.message ?: e.toString())
+                log("Model not loaded: $why")
                 withContext(Dispatchers.Main) {
                     modelBusy = null
-                    alert = "Model not loaded" to (e.message ?: e.toString())
+                    alert = "Model not loaded" to why
                 }
             }
             withContext(Dispatchers.Main) { refreshSavedModels() }
@@ -574,7 +722,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun useSavedModel(file: File) {
-        viewModelScope.launch(Dispatchers.IO) { openModelFile(file, quiet = false) }
+        val gen = modelGen.incrementAndGet()
+        viewModelScope.launch(Dispatchers.IO) { openModelFile(file, quiet = false, gen = gen) }
     }
 
     fun deleteSavedModel(file: File) {
@@ -583,20 +732,29 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         refreshSavedModels()
     }
 
-    private suspend fun openModelFile(file: File, quiet: Boolean) {
+    /** Opens, checks and uses a saved package. True if it is now the model, false if refused, null if overtaken. */
+    private suspend fun openModelFile(file: File, quiet: Boolean, gen: Long = modelGen.get()): Boolean? = modelMutex.withLock {
+        if (gen != modelGen.get()) return@withLock null      // a newer model was asked for meanwhile
         withContext(Dispatchers.Main) { modelBusy = "Checking ${file.name}…" }
+        var engine: OnnxEngine? = null
         try {
             val pkg = file.inputStream().buffered().use { ModelPackage.read(it, file.name) }
-            val engine = OnnxEngine(pkg)
-            val st = try { SelfTester.run(pkg, engine) } catch (e: Exception) { SelfTest(false, "The self-test could not run: ${e.message}") }
+            val eng = OnnxEngine(pkg)
+            engine = eng
+            val st = try { SelfTester.run(pkg, eng) } catch (e: Exception) { SelfTest(false, "The self-test could not run: ${e.message}") }
+            // MODEL_FORMAT.md: a package whose self-test does not reproduce on the phone is refused,
+            // since its readings would not be the PC's
+            if (!st.passed) throw ModelException("Refused: ${st.text}")
+            if (gen != modelGen.get()) { eng.close(); engine = null; withContext(Dispatchers.Main) { modelBusy = null }; return@withLock null }
             val refs = ReferenceStore(pkg)
-            val b = Brain(pkg, engine, refs, LiveReader(pkg, engine, refs))
+            val b = Brain(pkg, eng, refs, LiveReader(pkg, eng, refs))
             val old: Brain?
             synchronized(brainLock) {
                 old = brain
                 brain = b
                 capture = null
             }
+            engine = null                       // owned by the brain now
             old?.engine?.close()
             file.setLastModified(System.currentTimeMillis())
             prefs.edit().putString("model", file.name).apply()
@@ -613,12 +771,11 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 refreshRefUi()
                 refreshSavedModels()
                 if (!quiet) message = "Model loaded: ${pkg.name}"
-                if (!st.passed) alert = "Model self-test" to st.text
                 picture?.let { showPicture(it) }
             }
-            // a model that fixes the black level needs the camera set up again
+            // a different black level (or none after one) needs the camera set up again
             val s = session
-            if (pkg.blackLevel != null && s != null && s.streaming && requestedExposure.isFinite()) {
+            if (pkg.blackLevel != old?.pkg?.blackLevel && s != null && s.streaming && requestedExposure.isFinite()) {
                 withContext(cam) {
                     try {
                         val st2 = s.configure(requestedExposure, pkg.blackLevel)
@@ -626,12 +783,17 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                     } catch (e: Exception) { log("Black level: ${e.message}") }
                 }
             }
-        } catch (e: Exception) {
-            log("Model ${file.name} not opened: ${e.message}")
+            true
+        } catch (e: Throwable) {
+            engine?.close()
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            val why = if (e is OutOfMemoryError) "the file is too big for the phone's memory" else (e.message ?: e.toString())
+            log("Model ${file.name} not opened: $why")
             withContext(Dispatchers.Main) {
                 modelBusy = null
-                if (!quiet) alert = "Model not loaded" to (e.message ?: e.toString())
+                if (!quiet) alert = "Model not loaded" to why
             }
+            false
         }
     }
 
@@ -648,6 +810,12 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val name = displayName(uri) ?: "picture.tiff"
+                val size = try {
+                    ctx.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                        if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L
+                    } ?: -1L
+                } catch (_: Exception) { -1L }
+                if (size > 200L shl 20) throw IllegalStateException("the file is ${size shr 20} MB; pictures up to 200 MB can be opened")
                 val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("cannot open the file")
                 val pic = Pictures.readTiff(bytes)
                 // pictures saved by this app carry their exposure and gain
@@ -662,14 +830,19 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                         exposureDialog = ExposureFor.PICTURE
                     }
                 }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) { alert = "Picture not opened" to (e.message ?: e.toString()) }
+            } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                val why = if (e is OutOfMemoryError) "the picture is too big for the phone's memory" else (e.message ?: e.toString())
+                withContext(Dispatchers.Main) { alert = "Picture not opened" to why }
             }
         }
     }
 
+    private val pictureGen = AtomicLong(0)
+
     private fun showPicture(p: LoadedPicture) {
         picture = p
+        val gen = pictureGen.incrementAndGet()
         viewModelScope.launch(Dispatchers.Default) {
             val img = try { makePreview(p.pic.px, p.pic.width, p.pic.height) } catch (e: Exception) { null }
             val b = brain
@@ -677,13 +850,14 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 val fresh = LiveReader(b.pkg, b.engine, b.refs)   // one picture: no history, no lock
                 val shot = Shot(p.pic.px, p.pic.width, p.pic.height, p.exposureUs ?: b.pkg.exposureUs, p.gainDb ?: b.pkg.gainDb)
                 val raw = if (shot.width < b.pkg.region.x1 || shot.height < b.pkg.region.y1) readShot(b, shot)
-                else synchronized(brainLock) { fresh.read(shot) }
+                else synchronized(brainLock) { if (brain === b) fresh.read(shot) else Reading(State.SETTLING, "Model changed…") }
                 if (raw.state == State.READING || raw.state == State.IDENTIFIED)
                     raw.copy(state = State.IDENTIFIED, text = "One picture: the model's answer for it (no readings to agree with).")
                 else raw
             } catch (e: Exception) { Reading(State.ERROR, "Reading failed: ${e.message}") }
             withContext(Dispatchers.Main) {
-                if (picture === p) {
+                // only the newest request shows (whole-sensor toggles and model changes can overtake)
+                if (picture === p && gen == pictureGen.get()) {
                     preview = img
                     reading = r
                 }
@@ -800,18 +974,22 @@ class AppModel(app: Application) : AndroidViewModel(app) {
      * The camera's settings for Diagnostics, read on the camera thread with a time limit: a camera
      * that stopped answering (or a camera thread that is busy) must never hold Diagnostics up.
      */
+    private val settingsReadBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+
     private suspend fun readCameraSettings(): String? {
         val s = session ?: return null
         if (s.cameraNotAnswering) return "  (not read: the camera stopped answering)\n"
+        // one read at a time: Refresh and Save must not pile reads up on the camera thread
+        if (!settingsReadBusy.compareAndSet(false, true)) return "  (not read: an earlier read is still waiting for the camera)\n"
+        val until = System.currentTimeMillis() + 3500
         val job = CoroutineScope(cam).async {
-            buildString {
-                try { s.describeAll().forEach { (k, v) -> appendLine("  $k = $v") } } catch (e: Exception) { appendLine("  (could not read: ${e.message})") }
-            }
+            try {
+                buildString {
+                    try { s.describeAll(until).forEach { (k, v) -> appendLine("  $k = $v") } } catch (e: Exception) { appendLine("  (could not read: ${e.message})") }
+                }
+            } finally { settingsReadBusy.set(false) }
         }
-        return withTimeoutOrNull(4000) { job.await() } ?: run {
-            job.cancel()
-            "  (not read: the camera did not answer within 4 s)\n"
-        }
+        return withTimeoutOrNull(4000) { job.await() } ?: "  (not read: the camera did not answer within 4 s)\n"
     }
 
     suspend fun loadDiagnostics(): String = diagnosticsText(readCameraSettings())
@@ -890,7 +1068,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         try { ctx.unregisterReceiver(usbReceiver) } catch (_: Exception) { }
         val s = session
         session = null
-        try { s?.close() } catch (_: Exception) { }
+        // closing waits for threads and talks to the camera: never on the main thread
+        if (s != null) Thread({ try { s.close() } catch (_: Exception) { } }, "camera-close").start()
         synchronized(brainLock) { brain?.engine?.close(); brain = null }
         camExec.shutdown()
     }

@@ -166,7 +166,7 @@ class ModelPackage(
                         val n = zip.read(buf)
                         if (n < 0) break
                         total += n
-                        if (total > 512L shl 20) throw ModelException("$name inside the package is too big")
+                        if (total > 200L shl 20) throw ModelException("$name inside the package is too big (over 200 MB)")
                         out.write(buf, 0, n)
                     }
                     files[name] = out.toByteArray()

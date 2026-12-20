@@ -103,7 +103,9 @@ class U3vStream(
 
     fun health(): String {
         val ago = if (lastDataAt == 0L) "never" else "${System.currentTimeMillis() - lastDataAt} ms ago"
-        return "reads finished $readsDone, empty $readsEmpty, 1 s waits with nothing $quietSeconds, last data $ago"
+        val w = link.streamReadsWaiting
+        return "reads finished $readsDone, empty $readsEmpty, 1 s waits with nothing $quietSeconds, last data $ago" +
+            (if (w >= 0 && reading) ", waiting now $w" else "")
     }
 
     /** One finished read from the queue, counted; null on timeout. Flags [pipeStuck] on a run of empty reads. */
@@ -365,19 +367,29 @@ class U3vStream(
         if (notImage) return bad("payload type 0x%04X is not an image".format(payloadType))
         val expected = w.toLong() * h * bitsPerPixel(pf) / 8
         if (expected > 0 && got < expected) return bad("incomplete frame ($got of $expected bytes)")
+        // the camera's own count of valid bytes: a picture it marks short must not be shown with old pixels in its tail
+        if (expected > 0 && valid < expected) return bad("incomplete frame: the camera marked $valid of $expected bytes valid")
         framesOk++
         trace?.let { if (goodTraced < 2) { goodTraced++; traced++; log("Good picture $blockId (${w}x$h, $got B) read trace: $it") } }
         trace = null
         return RawFrame(blockId, pf, w, h, ox, oy, ts, payload, minOf(valid, got.toLong()).toInt(), status)
     }
 
+    private var lastBadLog = 0L
+
     private fun bad(why: String): RawFrame? {
         framesBad++
         lastProblem = why
+        val now = System.currentTimeMillis()
         if (framesBad <= 3) {
             trace?.let { t -> flushRun(t) }
             log("Broken picture: $why")
             trace?.let { log("  read trace: $it"); traced++ }
+            lastBadLog = now
+        } else if (now - lastBadLog >= 2000) {
+            // every later break is still in the log (at most one line every 2 s), not only the first three
+            log("Broken picture ($framesBad so far, $framesOk good): $why")
+            lastBadLog = now
         }
         trace = null
         return null

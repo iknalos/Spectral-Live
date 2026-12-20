@@ -35,6 +35,9 @@ interface UsbLink {
     /** Cancels the waiting reads (safe to call any time). */
     fun streamClose()
 
+    /** reads waiting on the stream pipe right now (-1 if unknown), for Diagnostics */
+    val streamReadsWaiting: Int get() = -1
+
     /** Clears a halt (stall) on the stream pipe; returns true if the camera accepted it. */
     fun clearStreamHalt(): Boolean
 

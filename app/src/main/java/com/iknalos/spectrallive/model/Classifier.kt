@@ -26,12 +26,18 @@ class OnnxEngine(pkg: ModelPackage) : ProbabilityEngine {
     private val nClasses = pkg.classes.size
 
     init {
-        val opts = OrtSession.SessionOptions()
-        opts.setIntraOpNumThreads(4)
-        opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-        session = env.createSession(pkg.onnx, opts)
-        if (inputName !in session.inputNames) throw ModelException("model.onnx has no input '$inputName' (has ${session.inputNames})")
-        if (outputName !in session.outputNames) throw ModelException("model.onnx has no output '$outputName' (has ${session.outputNames})")
+        session = OrtSession.SessionOptions().use { opts ->
+            opts.setIntraOpNumThreads(4)
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            env.createSession(pkg.onnx, opts)
+        }
+        try {
+            if (inputName !in session.inputNames) throw ModelException("model.onnx has no input '$inputName' (has ${session.inputNames})")
+            if (outputName !in session.outputNames) throw ModelException("model.onnx has no output '$outputName' (has ${session.outputNames})")
+        } catch (e: Exception) {
+            session.close()                 // a refused model must not keep its native memory
+            throw e
+        }
     }
 
     override fun predict(rows: FloatArray, n: Int, f: Int): FloatArray {
@@ -84,7 +90,8 @@ object SelfTester {
             var worst = 0.0
             val c = pkg.classes.size
             for (i in 0 until n) { val r = probs.getJSONArray(i); for (k in 0 until c) worst = max(worst, abs(p[i * c + k] - r.getDouble(k))) }
-            if (worst > atol) { ok = false; notes += "probabilities differ from the PC by up to %.2g (allowed %.0g)".format(worst, atol) }
+            // NaN anywhere stays NaN in max() and fails here (NaN > atol would be false)
+            if (!(worst <= atol)) { ok = false; notes += "probabilities differ from the PC by up to %.2g (allowed %.0g)".format(worst, atol) }
             else notes += "$n rows give the PC's probabilities (largest difference %.1g)".format(worst)
         }
         st.optJSONObject("features")?.let { fj ->
@@ -126,7 +133,8 @@ object SelfTester {
                 val a = rows.x[i * f + k].toDouble()
                 val b = want[i * f + k].toDouble()
                 if (a.isNaN() && b.isNaN()) continue
-                if (abs(a - b) > rtol * max(abs(b), 1.0) + 1e-6) return "row $i value $k is $a on the phone but $b on the PC"
+                // a NaN on one side only is a mismatch (the plain comparison would let it through)
+                if (a.isNaN() != b.isNaN() || !(abs(a - b) <= rtol * max(abs(b), 1.0) + 1e-6)) return "row $i value $k is $a on the phone but $b on the PC"
             }
         }
         return null

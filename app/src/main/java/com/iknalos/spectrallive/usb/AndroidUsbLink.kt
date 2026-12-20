@@ -73,6 +73,7 @@ class AndroidUsbLink(manager: UsbManager, val device: UsbDevice) : UsbLink {
     private var requests = HashSet<UsbRequest>()
     private var held: UsbRequest? = null      // handed to the caller, queued again on the next call
     private var waiting = 0
+    override val streamReadsWaiting: Int get() = waiting
 
     override fun streamOpen(size: Int, count: Int): Int = synchronized(streamLock) {
         closeRequests()

@@ -12,6 +12,8 @@ import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.pow
@@ -34,8 +36,29 @@ class Frame internal constructor(
     private val pool: ((ShortArray) -> Unit)?,
 ) {
     private val refs = AtomicInteger(1)
-    fun acquire(): Frame { refs.incrementAndGet(); return this }
-    fun release() { if (refs.decrementAndGet() == 0) pool?.invoke(pixels) }
+
+    /**
+     * Takes one more reference, unless the frame was already given back (count 0, buffer back in
+     * the pool and maybe already holding a newer picture): then false and nothing changes.
+     */
+    fun tryAcquire(): Boolean {
+        while (true) {
+            val n = refs.get()
+            if (n <= 0) return false
+            if (refs.compareAndSet(n, n + 1)) return true
+        }
+    }
+
+    fun acquire(): Frame { check(tryAcquire()) { "frame ${blockId} was already released" }; return this }
+
+    /** Gives one reference back; the last one returns the buffer to the pool (exactly once). */
+    fun release() {
+        while (true) {
+            val n = refs.get()
+            if (n <= 0) return                      // released too often: never pool the buffer twice
+            if (refs.compareAndSet(n, n - 1)) { if (n == 1) pool?.invoke(pixels); return }
+        }
+    }
 
     fun at(y: Int, x: Int): Int = pixels[y * width + x].toInt() and 0xFFFF
 
@@ -120,7 +143,17 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
     /** empty image buffers for the stream to read into */
     private val spare = ArrayBlockingQueue<ByteArray>(3)
     @Volatile var dropped = 0L; private set
-    private val lock = Any()
+    /**
+     * Guards configure/start/stop/restart. A ReentrantLock, so the reader thread can wait for it
+     * without ever blocking a stop() that is waiting for the reader (it polls [runGen] meanwhile).
+     */
+    private val lock = ReentrantLock()
+    /** bumped on every start and stop: a reader or unpacker from an older run sees it and ends */
+    @Volatile private var runGen = 0L
+    /** stuck-stream clock starts here: after AcquisitionStart and after each restart */
+    @Volatile private var quietFrom = 0L
+    /** the camera's black level before the app first changed it (null while unchanged) */
+    private var cameraBlack: Double? = null
 
     fun open() {
         xml = device.bootstrap()
@@ -140,7 +173,7 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         }
     }
 
-    fun configure(exposureUs: Double, blackLevel: Double?): CameraSettings = synchronized(lock) {
+    fun configure(exposureUs: Double, blackLevel: Double?): CameraSettings = lock.withLock {
         val problems = ArrayList<String>()
         val wasStreaming = streaming
         if (wasStreaming) stopInternal()
@@ -191,13 +224,22 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
             if (nodes.getEnum("GainAuto") != "Off") nodes.setEnum("GainAuto", "Off")
         }
         attempt(problems, "Gain x1 (0 dB)") { writeGainOne() }
-        if (blackLevel != null) attempt(problems, "Black level ${blackLevel}") {
+        // a model with a black level sets it; a model without one gets the camera's own level back
+        // (the one it had before this app first changed it), not the previous model's
+        val wantBlack = blackLevel ?: cameraBlack
+        if (wantBlack != null) attempt(problems, "Black level $wantBlack") {
             if (has("BlackLevelSelector") && "All" in nodes.enumEntries("BlackLevelSelector")) nodes.setEnum("BlackLevelSelector", "All")
+            if (cameraBlack == null) cameraBlack = when {
+                has("BlackLevel") -> nodes.getFloat("BlackLevel")
+                has("BlackLevelRaw") -> nodes.getInt("BlackLevelRaw").toDouble()
+                else -> null
+            }
             when {
-                has("BlackLevel") -> nodes.setFloat("BlackLevel", blackLevel)
-                has("BlackLevelRaw") -> nodes.setInt("BlackLevelRaw", blackLevel.toLong())
+                has("BlackLevel") -> nodes.setFloat("BlackLevel", wantBlack)
+                has("BlackLevelRaw") -> nodes.setInt("BlackLevelRaw", wantBlack.toLong())
                 else -> throw IllegalStateException("no black level setting")
             }
+            if (blackLevel == null) cameraBlack = null
         }
         bump(readBack(problems))
         if (wasStreaming) startInternal()
@@ -236,7 +278,7 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
     }
 
     /** Changes only the exposure (works while streaming). Returns the exposure the camera reports. */
-    fun setExposure(us: Double): CameraSettings = synchronized(lock) {
+    fun setExposure(us: Double): CameraSettings = lock.withLock {
         val problems = ArrayList<String>()
         attempt(problems, "Exposure") { writeExposure(us) }
         bump(readBack(problems + settings.problems.filterNot { it.startsWith("Exposure:") }))
@@ -282,22 +324,42 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
     }
 
     /** Every feature the app cares about, as text, for the diagnostics page. */
-    fun describeAll(): List<Pair<String, String>> = listOf(
+    /**
+     * The settings that matter for a reading, as text, read from the camera. Stops at [untilMs]
+     * (wall clock) and at the first one the camera does not answer: on a camera that stopped
+     * answering every further read would only wait out its own timeouts.
+     */
+    fun describeAll(untilMs: Long = Long.MAX_VALUE): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>()
+        for (name in DESCRIBED) {
+            if (!has(name)) continue
+            if (System.currentTimeMillis() > untilMs) { out += "…" to "(stopped: time limit)"; break }
+            val v = nodes.describe(name)
+            out += name to v
+            if (v.startsWith("(error:") && "did not answer" in v) { out += "…" to "(stopped: the camera did not answer)"; break }
+        }
+        return out
+    }
+
+    private val DESCRIBED = listOf(
         "DeviceVendorName", "DeviceModelName", "DeviceSerialNumber", "DeviceFirmwareVersion", "DeviceLinkSpeed",
         "Width", "Height", "OffsetX", "OffsetY", "BinningHorizontal", "BinningHorizontalMode", "BinningVertical",
         "BinningVerticalMode", "PixelFormat", "ExposureMode", "ExposureAuto", "ExposureTime", "GainAuto", "GainSelector",
         "Gain", "BlackLevelSelector", "BlackLevel", "Gamma", "DefectPixelCorrectionMode", "AcquisitionMode",
         "AcquisitionFrameRateEnable", "AcquisitionFrameRate", "ResultingFrameRate", "PayloadSize", "TLParamsLocked",
         "DeviceTemperature",
-    ).filter { has(it) }.map { it to nodes.describe(it) }
+    )
 
     // ------------------------------------------------------------------ streaming
 
-    fun start() = synchronized(lock) { startInternal() }
-    fun stop() = synchronized(lock) { stopInternal() }
+    fun start() = lock.withLock { startInternal() }
+    fun stop() = lock.withLock { stopInternal() }
 
     private fun startInternal() {
         if (streaming) return
+        val gen = ++runGen
+        cameraNotAnswering = false
+        restartFailures = 0
         stream.disable()
         stream.drain()
         stream.configure()
@@ -311,12 +373,13 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         stream.startReading()
         streaming = true
         lastError = null
+        quietFrom = System.currentTimeMillis()
         // one thread only takes finished USB reads and queues them again; another unpacks. The
         // camera's buffer holds under a millisecond of picture, so reads must always be waiting:
         // [U3vStream.startReading] keeps dozens queued. Both threads run before the camera starts.
-        val r = Thread({ readLoop() }, "camera-usb")
+        val r = Thread({ readLoop(gen) }, "camera-usb")
         r.priority = Thread.MAX_PRIORITY
-        val t = Thread({ processLoop() }, "camera-unpack")
+        val t = Thread({ processLoop(gen) }, "camera-unpack")
         t.priority = Thread.MAX_PRIORITY - 1
         reader = r
         thread = t
@@ -326,32 +389,41 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
             nodes.execute("AcquisitionStart")
         } catch (e: Exception) {
             streaming = false
+            runGen++
             reader?.join(3000); reader = null
             thread?.join(3000); thread = null
-            stream.stopReading()
             stream.disable()
+            stream.stopReading()
             throw e
         }
+        quietFrom = System.currentTimeMillis()      // a slow AcquisitionStart is not a stuck stream
         log("Streaming started")
     }
 
     private fun stopInternal() {
         if (!streaming) return
+        val answering = !cameraNotAnswering
+        // 1. the camera stops sending while the reader still takes the reads (as pylon/GenTL do:
+        //    acquisition off first, host side after). Cancelling the reads first left the camera
+        //    sending into a pipe with no read waiting.
+        if (answering) try { if (has("AcquisitionStop")) nodes.execute("AcquisitionStop") } catch (e: Exception) { log("Stop: ${e.message}") }
+        // 2. the threads end (an older run's threads see the new generation and end too)
         streaming = false
+        runGen++
         reader?.join(3000)
         reader = null
         thread?.join(3000)
         thread = null
+        // 3. stream off with the reads still waiting, then the reads cancelled
+        if (answering) stream.disable()
         stream.stopReading()
         handoff.clear()
         if (dropped > 0) log("$dropped pictures skipped while the phone was still unpacking the one before")
-        if (cameraNotAnswering) {
+        if (!answering) {
             // nothing gets through to it; each try would only wait out its timeouts
             log("Streaming stopped (the camera was not answering)")
             return
         }
-        try { if (has("AcquisitionStop")) nodes.execute("AcquisitionStop") } catch (e: Exception) { log("Stop: ${e.message}") }
-        stream.disable()
         try { if (has("TLParamsLocked")) nodes.setInt("TLParamsLocked", 0) } catch (_: Exception) { }
         stream.drain()
         log("Streaming stopped")
@@ -361,9 +433,12 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
     @Volatile var restarts = 0; private set
     /** when the last whole picture came in (0 before the first) */
     @Volatile var lastFrameAt = 0L; private set
-    /** the camera stopped answering its control pipe: only unplugging it brings it back */
+    /**
+     * The camera stopped answering its control pipe. The reader then asks it once every 10 s
+     * whether it answers again; unplugging it is the sure way back.
+     */
     @Volatile var cameraNotAnswering = false; private set
-    private var restartFailures = 0
+    @Volatile private var restartFailures = 0
     val streamHealth: String get() = stream.health()
     val readerState: String get() = reader?.let { if (it.isAlive) it.state.name else "ended" } ?: "not running"
 
@@ -380,37 +455,56 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
      * straight back to reading. If the pictures stop (a failed pipe, or silence), the stream is
      * restarted by itself, with growing pauses between tries while it keeps failing.
      */
-    private fun readLoop() {
+    private fun readLoop(gen: Long) {
         dropped = 0
         lastFrameAt = 0L
-        restartFailures = 0
-        cameraNotAnswering = false
         var misses = 0
-        var lastGood = System.currentTimeMillis()
+        var lastGood = 0L
         var nextRestartAt = 0L
         var backoff = 2000L
+        var lastProbe = 0L
         var lastLogged: String? = null
         var repeats = 0
+        fun live() = streaming && gen == runGen
         fun tryRestart(why: String) {
-            restartStream(why)
-            nextRestartAt = System.currentTimeMillis() + backoff
+            val ok = restartStream(gen, why)
+            val now = System.currentTimeMillis()
+            // after a restart give the camera at least the stuck-stream time to send a picture; after a
+            // failed one wait past U3vDevice's not-answering window, so the next try really asks it
+            nextRestartAt = now + if (ok) maxOf(backoff, quietLimitMs()) else maxOf(backoff, U3vDevice.SILENT_MS + 1000)
             backoff = (backoff * 2).coerceAtMost(10_000L)
         }
-        while (streaming) {
-            if (cameraNotAnswering) { fps = 0.0; nap(200); continue }
+        while (live()) {
+            if (cameraNotAnswering) {
+                fps = 0.0
+                val now = System.currentTimeMillis()
+                if (now - lastProbe >= 10_000) {
+                    lastProbe = now
+                    if (device.probe()) {
+                        log("The camera answers again")
+                        cameraNotAnswering = false
+                        restartFailures = 0
+                        lastError = null
+                        nextRestartAt = 0L
+                        tryRestart("the camera answers again")
+                    }
+                }
+                nap(200)
+                continue
+            }
             if (!stream.reading) {
                 // the last restart failed: try again when the pause is over
                 if (System.currentTimeMillis() >= nextRestartAt) tryRestart("trying again") else nap(100)
                 continue
             }
             val raw = try {
-                stream.readFrame(2000)
+                stream.readFrame(500)
             } catch (e: Throwable) {
                 val msg = e.message ?: e.toString()
                 lastError = msg
                 // the same failure over and over is logged once, with a count, so the log keeps its history
                 if (msg == lastLogged) repeats++ else {
-                    if (repeats > 0) log("  (the same ${repeats} more times)")
+                    if (repeats > 0) log("  (the same $repeats more times)")
                     log("Image reader: $e")
                     lastLogged = msg; repeats = 0
                 }
@@ -420,16 +514,16 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
             if (raw == null) {
                 misses++
                 val now = System.currentTimeMillis()
-                val quiet = now - lastGood
+                val quiet = now - maxOf(lastGood, quietFrom)
                 if (quiet > 2000) fps = 0.0
-                if (misses == 5 && lastError == null) lastError = stream.lastProblem ?: "No pictures from the camera"
+                if (misses == 10 && lastError == null) lastError = stream.lastProblem ?: "No pictures from the camera"
                 if (stream.pipeStuck || quiet > quietLimitMs()) {
                     if (now >= nextRestartAt) tryRestart(if (stream.pipeStuck) "the image pipe failed" else "no picture for %.1f s".format(quiet / 1000.0))
                     else if (stream.pipeStuck) nap(20)
                 }
                 continue
             }
-            if (repeats > 0) { log("  (the same ${repeats} more times)"); repeats = 0 }
+            if (repeats > 0) { log("  (the same $repeats more times)"); repeats = 0 }
             lastLogged = null
             misses = 0
             backoff = 2000L
@@ -448,41 +542,52 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
     }
 
     /**
-     * Starts the image stream again without closing the camera: reads cancelled, acquisition and
-     * stream off, the stream pipe's halt cleared (only if it failed), leftovers drained, then
-     * everything back on. A camera that no longer answers is left alone after two tries: going on
-     * only keeps it busy, and unplugging it is the one thing that brings it back.
+     * Starts the image stream again without closing the camera: acquisition and stream off while
+     * the reads are still waiting, reads cancelled, the stream pipe's halt cleared (only if it
+     * failed), leftovers drained, then everything back on. Returns true if it restarted.
+     *
+     * Runs on the reader thread, and never waits for the lock while a newer run exists: stop() and
+     * configure() hold the lock while they wait for this thread to end.
      */
-    private fun restartStream(why: String) {
-        synchronized(lock) {
-            if (!streaming || cameraNotAnswering) return
+    private fun restartStream(gen: Long, why: String): Boolean {
+        while (!lock.tryLock(50, TimeUnit.MILLISECONDS)) if (!streaming || gen != runGen) return false
+        try {
+            if (!streaming || gen != runGen || cameraNotAnswering) return false
             restarts++
             val halted = stream.pipeStuck
             log("Restarting the image stream ($why; ${stream.health()})")
             lastError = "Restarting the camera stream ($why)"
             try {
-                stream.stopReading()
                 // throws if the camera does not answer: then nothing else would get through either
                 if (has("AcquisitionStop")) nodes.execute("AcquisitionStop")
                 stream.disable()
+                stream.stopReading()
                 val cleared = if (halted) link.clearStreamHalt() else null
                 stream.drain()
                 stream.enable()
                 stream.startReading()
                 nodes.execute("AcquisitionStart")
+                quietFrom = System.currentTimeMillis()
                 restartFailures = 0
                 lastError = null
                 log("  stream restarted" + (cleared?.let { " (halt cleared: ${if (it) "yes" else "no"})" } ?: ""))
+                return true
             } catch (e: Exception) {
-                restartFailures++
                 stream.stopReading()
+                // only a camera that takes nothing at all counts towards "not answering"; a refusal
+                // (busy, locked) or a phone problem is tried again with growing pauses
+                val silent = (e.message ?: "").contains("did not answer")
+                if (silent) restartFailures++
                 log("  restart failed: ${e.message}")
-                if (restartFailures >= 2) {
+                if (silent && restartFailures >= 2) {
                     cameraNotAnswering = true
                     lastError = NOT_ANSWERING
                     log("The camera stopped answering: it needs to be unplugged and plugged in again")
                 } else lastError = "The camera stream could not restart: ${e.message}"
+                return false
             }
+        } finally {
+            lock.unlock()
         }
     }
 
@@ -490,11 +595,11 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         if (buf.size == stream.payloadBytes) spare.offer(buf)
     }
 
-    private fun processLoop() {
+    private fun processLoop(gen: Long) {
         val times = ArrayDeque<Long>()
         var seenGen = -1L
         var settleLeft = 0
-        while (streaming) {
+        while (streaming && gen == runGen) {
             val raw = try { handoff.poll(200, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { null } ?: continue
             try { process(raw, times, seenGen, settleLeft).let { (g, s) -> seenGen = g; settleLeft = s } }
             finally { recycle(raw.data) }
@@ -531,11 +636,16 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         return seenGen to settleLeft
     }
 
+    /** block id of the newest frame (-1 if none), to see whether a new one came without taking it */
+    val latestBlock: Long get() = latestRef.get()?.blockId ?: -1L
+
     /** The newest frame, acquired for the caller (call [Frame.release] when done), or null. */
     fun latest(): Frame? {
         while (true) {
             val f = latestRef.get() ?: return null
-            f.acquire()
+            // the unpacker may replace and give back this frame between the two lines: a frame whose
+            // count already reached 0 must not come back to life (its buffer is in the pool)
+            if (!f.tryAcquire()) continue
             if (latestRef.get() === f) return f
             f.release()          // replaced meanwhile; try the newer one
         }

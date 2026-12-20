@@ -47,7 +47,8 @@ class ReferenceStore(private val pkg: ModelPackage) {
     fun add(e: RefEntry) = synchronized(this) {
         val l = if (e.which == Which.DARK) dark else ref
         l += e
-        while (l.size > 12) l.removeAt(l.indexOfFirst { it.live })
+        // keep the 12 newest pictures taken on the phone (the package's own training ones always stay)
+        while (l.count { it.live } > 12) l.removeAt(l.indexOfFirst { it.live })
     }
 
     fun hasLive(which: Which) = synchronized(this) { (if (which == Which.DARK) dark else ref).any { it.live } }

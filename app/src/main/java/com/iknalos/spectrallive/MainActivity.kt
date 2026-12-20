@@ -34,6 +34,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        vm.scanForCamera()
+        vm.onResumed()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        vm.onAppShown()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // a rotation recreates the screen in a moment: keep streaming through it
+        if (!isChangingConfigurations) vm.onAppHidden()
     }
 }

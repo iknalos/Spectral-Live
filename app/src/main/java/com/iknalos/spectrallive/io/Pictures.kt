@@ -170,7 +170,7 @@ object Pictures {
         val comp = one(259, 1)
         if (comp != 1) throw IllegalArgumentException("compressed TIFF (method $comp) is not supported; save it uncompressed")
         if (bits != 8 && bits != 16) throw IllegalArgumentException("$bits-bit TIFF is not supported (8 or 16 bit only)")
-        if (w <= 0 || h <= 0 || w.toLong() * h > 64_000_000) throw IllegalArgumentException("picture size ${w}x$h is not supported")
+        if (w <= 0 || h <= 0 || w.toLong() * h > 32_000_000) throw IllegalArgumentException("picture size ${w}x$h is not supported (at most 32 megapixels)")
         val offs = tags[273] ?: throw IllegalArgumentException("TIFF has no strips (tiled TIFF is not supported)")
         val counts = tags[279]
         val bpp = bits / 8 * spp

@@ -41,6 +41,8 @@ class U3vDevice(private val link: UsbLink, private val log: (String) -> Unit = {
 
     companion object {
         const val MAGIC_CMD = 0x43563355           // "U3VC"
+        /** after a request the camera did not answer at all, further requests fail at once for this long */
+        const val SILENT_MS = 3000L
         const val READMEM_CMD = 0x0800
         const val READMEM_ACK = 0x0801
         const val WRITEMEM_CMD = 0x0802
@@ -119,11 +121,28 @@ class U3vDevice(private val link: UsbLink, private val log: (String) -> Unit = {
         return requestId
     }
 
+    /**
+     * Until when calls fail at once: after a transaction the camera would not take at all (every
+     * try "sending failed", as the frozen dart did), further ones would each wait out their
+     * timeouts (3 s apiece) and hold up the camera thread for minutes. A successful transaction
+     * ends it; [probe] ignores it.
+     */
+    @Volatile private var silentUntil = 0L
+
+    /** Asks the camera one thing once (its GenCP version), ignoring the not-answering window: true if it answered. */
+    fun probe(): Boolean = try {
+        transact(READMEM_CMD, ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN).putLong(0).putShort(0).putShort(4).array(),
+            READMEM_ACK, tries = 1, probe = true) { "reading 0x0 (4 bytes, is it answering?)" }
+        true
+    } catch (_: Exception) { false }
+
     /** One command + acknowledge exchange; returns the acknowledge's data part. */
-    private fun transact(command: Int, scd: ByteArray, expectAck: Int, what: () -> String): ByteArray = synchronized(lock) {
+    private fun transact(command: Int, scd: ByteArray, expectAck: Int, tries: Int = 3, probe: Boolean = false, what: () -> String): ByteArray = synchronized(lock) {
+        if (!probe && System.currentTimeMillis() < silentUntil)
+            throw U3vException("Camera did not answer ${what()}: it is not answering (no answer to the last request)")
         var lastError = "no answer"
         val ack = ByteArray(maxAck.coerceAtLeast(64))
-        repeat(3) { attempt ->
+        repeat(tries) { attempt ->
             if (attempt > 0) retries++
             val id = nextId()
             val pkt = ByteBuffer.allocate(HEADER + scd.size).order(ByteOrder.LITTLE_ENDIAN)
@@ -140,6 +159,7 @@ class U3vDevice(private val link: UsbLink, private val log: (String) -> Unit = {
             }
             transactions++
             var deadline = System.currentTimeMillis() + responseMs + 200
+            val latest = System.currentTimeMillis() + 10_000        // PENDING_ACKs may not stretch one try further
             while (true) {
                 val left = (deadline - System.currentTimeMillis()).toInt()
                 if (left <= 0) { lastError = "no answer in time"; break }
@@ -158,7 +178,7 @@ class U3vDevice(private val link: UsbLink, private val log: (String) -> Unit = {
                 if (cmd == PENDING_ACK) {
                     // the camera needs longer: SCD = reserved(2) + timeout ms(2)
                     val extra = if (len >= 4 && n >= HEADER + 4) (ByteBuffer.wrap(ack, HEADER + 2, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF) else 1000
-                    deadline = System.currentTimeMillis() + extra + 100
+                    deadline = minOf(System.currentTimeMillis() + extra + 100, latest)
                     continue
                 }
                 if (ackId != id || cmd != expectAck) {                 // stale answer from an earlier try
@@ -166,12 +186,16 @@ class U3vDevice(private val link: UsbLink, private val log: (String) -> Unit = {
                         .format(cmd, if (status == 0) "ok" else statusName(status))
                     continue
                 }
+                silentUntil = 0L                                  // it answers
                 if (status != 0) throw U3vException("Camera refused ${what()}: ${statusName(status)}")
                 if (n < HEADER + len) throw U3vException("Camera answer cut short for ${what()} ($n of ${HEADER + len} bytes)")
                 return ack.copyOfRange(HEADER, HEADER + len)
             }
-            log("Try ${attempt + 1} of 3, ${what()}: $lastError")
+            log("Try ${attempt + 1} of $tries, ${what()}: $lastError")
         }
+        // only a camera that would not even take the request: one that ignores a single request
+        // (an optional register, as the dart does at 0x84) is still answering others
+        if (lastError.startsWith("sending failed")) silentUntil = System.currentTimeMillis() + SILENT_MS
         throw U3vException("Camera did not answer ${what()}: $lastError")
     }
 
