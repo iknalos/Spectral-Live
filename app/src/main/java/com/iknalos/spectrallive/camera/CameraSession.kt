@@ -80,6 +80,9 @@ data class CameraSettings(
  *  - gain auto Off, gain 0 dB (= x1, no multiplication)
  *  - black level only if the loaded model asks for one
  */
+/** Shown when the camera no longer answers at all (only unplugging it resets it). */
+const val NOT_ANSWERING = "The camera stopped answering. Unplug it and plug it back in."
+
 class CameraSession(private val link: UsbLink, private val log: (String) -> Unit) {
 
     val device = U3vDevice(link, log)
@@ -342,6 +345,11 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         stream.stopReading()
         handoff.clear()
         if (dropped > 0) log("$dropped pictures skipped while the phone was still unpacking the one before")
+        if (cameraNotAnswering) {
+            // nothing gets through to it; each try would only wait out its timeouts
+            log("Streaming stopped (the camera was not answering)")
+            return
+        }
         try { if (has("AcquisitionStop")) nodes.execute("AcquisitionStop") } catch (e: Exception) { log("Stop: ${e.message}") }
         stream.disable()
         try { if (has("TLParamsLocked")) nodes.setInt("TLParamsLocked", 0) } catch (_: Exception) { }
@@ -353,6 +361,9 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
     @Volatile var restarts = 0; private set
     /** when the last whole picture came in (0 before the first) */
     @Volatile var lastFrameAt = 0L; private set
+    /** the camera stopped answering its control pipe: only unplugging it brings it back */
+    @Volatile var cameraNotAnswering = false; private set
+    private var restartFailures = 0
     val streamHealth: String get() = stream.health()
     val readerState: String get() = reader?.let { if (it.isAlive) it.state.name else "ended" } ?: "not running"
 
@@ -362,25 +373,48 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         return if (e.isNaN()) 2500L else maxOf(2500L, (e * 3 / 1000).toLong() + 1000L)
     }
 
+    private fun nap(ms: Long) { try { Thread.sleep(ms) } catch (_: InterruptedException) { } }
+
     /**
      * Reads pictures from USB without pause, open-ended until [stop]; hands each one over and goes
-     * straight back to reading. If the pictures stop (a stuck pipe, or silence), the stream is
+     * straight back to reading. If the pictures stop (a failed pipe, or silence), the stream is
      * restarted by itself, with growing pauses between tries while it keeps failing.
      */
     private fun readLoop() {
-        var misses = 0
         dropped = 0
         lastFrameAt = 0L
+        restartFailures = 0
+        cameraNotAnswering = false
+        var misses = 0
         var lastGood = System.currentTimeMillis()
         var nextRestartAt = 0L
         var backoff = 2000L
+        var lastLogged: String? = null
+        var repeats = 0
+        fun tryRestart(why: String) {
+            restartStream(why)
+            nextRestartAt = System.currentTimeMillis() + backoff
+            backoff = (backoff * 2).coerceAtMost(10_000L)
+        }
         while (streaming) {
+            if (cameraNotAnswering) { fps = 0.0; nap(200); continue }
+            if (!stream.reading) {
+                // the last restart failed: try again when the pause is over
+                if (System.currentTimeMillis() >= nextRestartAt) tryRestart("trying again") else nap(100)
+                continue
+            }
             val raw = try {
                 stream.readFrame(2000)
             } catch (e: Throwable) {
-                lastError = e.message ?: e.toString()
-                log("Image reader: $e")
-                try { Thread.sleep(if (e is Error) 200 else 20) } catch (_: InterruptedException) { }
+                val msg = e.message ?: e.toString()
+                lastError = msg
+                // the same failure over and over is logged once, with a count, so the log keeps its history
+                if (msg == lastLogged) repeats++ else {
+                    if (repeats > 0) log("  (the same ${repeats} more times)")
+                    log("Image reader: $e")
+                    lastLogged = msg; repeats = 0
+                }
+                nap(if (e is Error) 200 else 20)
                 null
             }
             if (raw == null) {
@@ -388,18 +422,15 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
                 val now = System.currentTimeMillis()
                 val quiet = now - lastGood
                 if (quiet > 2000) fps = 0.0
-                if (misses == 5) lastError = stream.lastProblem ?: "No pictures from the camera"
+                if (misses == 5 && lastError == null) lastError = stream.lastProblem ?: "No pictures from the camera"
                 if (stream.pipeStuck || quiet > quietLimitMs()) {
-                    if (now >= nextRestartAt) {
-                        restartStream(if (stream.pipeStuck) "the image pipe failed" else "no picture for %.1f s".format(quiet / 1000.0))
-                        nextRestartAt = System.currentTimeMillis() + backoff
-                        backoff = (backoff * 2).coerceAtMost(10_000L)
-                    } else if (stream.pipeStuck) {
-                        try { Thread.sleep(20) } catch (_: InterruptedException) { }
-                    }
+                    if (now >= nextRestartAt) tryRestart(if (stream.pipeStuck) "the image pipe failed" else "no picture for %.1f s".format(quiet / 1000.0))
+                    else if (stream.pipeStuck) nap(20)
                 }
                 continue
             }
+            if (repeats > 0) { log("  (the same ${repeats} more times)"); repeats = 0 }
+            lastLogged = null
             misses = 0
             backoff = 2000L
             lastGood = System.currentTimeMillis()
@@ -418,27 +449,39 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
 
     /**
      * Starts the image stream again without closing the camera: reads cancelled, acquisition and
-     * stream off, the stream pipe's halt cleared, leftovers drained, then everything back on.
+     * stream off, the stream pipe's halt cleared (only if it failed), leftovers drained, then
+     * everything back on. A camera that no longer answers is left alone after two tries: going on
+     * only keeps it busy, and unplugging it is the one thing that brings it back.
      */
     private fun restartStream(why: String) {
         synchronized(lock) {
-            if (!streaming) return
+            if (!streaming || cameraNotAnswering) return
             restarts++
+            val halted = stream.pipeStuck
             log("Restarting the image stream ($why; ${stream.health()})")
             lastError = "Restarting the camera stream ($why)"
             try {
                 stream.stopReading()
-                try { if (has("AcquisitionStop")) nodes.execute("AcquisitionStop") } catch (e: Exception) { log("  acquisition stop: ${e.message}") }
+                // throws if the camera does not answer: then nothing else would get through either
+                if (has("AcquisitionStop")) nodes.execute("AcquisitionStop")
                 stream.disable()
-                val cleared = link.clearStreamHalt()
+                val cleared = if (halted) link.clearStreamHalt() else null
                 stream.drain()
                 stream.enable()
                 stream.startReading()
                 nodes.execute("AcquisitionStart")
-                log("  stream restarted (halt cleared: ${if (cleared) "yes" else "no"})")
+                restartFailures = 0
+                lastError = null
+                log("  stream restarted" + (cleared?.let { " (halt cleared: ${if (it) "yes" else "no"})" } ?: ""))
             } catch (e: Exception) {
+                restartFailures++
+                stream.stopReading()
                 log("  restart failed: ${e.message}")
-                lastError = "The camera stream could not restart: ${e.message}"
+                if (restartFailures >= 2) {
+                    cameraNotAnswering = true
+                    lastError = NOT_ANSWERING
+                    log("The camera stopped answering: it needs to be unplugged and plugged in again")
+                } else lastError = "The camera stream could not restart: ${e.message}"
             }
         }
     }

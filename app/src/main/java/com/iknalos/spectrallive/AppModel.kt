@@ -24,6 +24,7 @@ import androidx.lifecycle.viewModelScope
 import com.iknalos.spectrallive.camera.CameraSession
 import com.iknalos.spectrallive.camera.CameraSettings
 import com.iknalos.spectrallive.camera.Frame
+import com.iknalos.spectrallive.camera.NOT_ANSWERING
 import com.iknalos.spectrallive.io.Pictures
 import com.iknalos.spectrallive.io.ReadingsLog
 import com.iknalos.spectrallive.io.Storage
@@ -45,7 +46,10 @@ import com.iknalos.spectrallive.update.UpdateInfo
 import com.iknalos.spectrallive.update.Updater
 import com.iknalos.spectrallive.usb.AndroidUsbLink
 import com.iknalos.spectrallive.usb.U3vUsb
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -283,7 +287,9 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 log("Connect failed: ${e.message}")
                 try { link?.close() } catch (_: Exception) { }
                 session = null
-                withContext(Dispatchers.Main) { setConn(Conn.ERROR, "Camera did not answer: ${e.message}") }
+                // "sending failed": the camera takes nothing at all, which only unplugging it fixes
+                val stuck = (e.message ?: "").contains("sending failed")
+                withContext(Dispatchers.Main) { setConn(Conn.ERROR, if (stuck) NOT_ANSWERING else "Camera did not answer: ${e.message}") }
             }
         }
     }
@@ -749,7 +755,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Everything needed to fix a problem with a camera the app was never tried on. */
-    fun diagnosticsText(): String = buildString {
+    fun diagnosticsText(cameraSettings: String? = null): String = buildString {
         appendLine("Spectral Live build ${BuildConfig.VERSION_CODE} (${BuildConfig.VERSION_NAME})")
         appendLine("Phone: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}")
         appendLine("Connection: $conn — $connText")
@@ -771,7 +777,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             appendLine("Control transactions ${s.device.transactions}, retries ${s.device.retries}")
             appendLine()
             appendLine("Settings read back from the camera:")
-            try { s.describeAll().forEach { (k, v) -> appendLine("  $k = $v") } } catch (e: Exception) { appendLine("  (could not read: ${e.message})") }
+            append(cameraSettings ?: "  (not read)\n")
             if (settings.problems.isNotEmpty()) {
                 appendLine("Not applied:")
                 settings.problems.forEach { appendLine("  $it") }
@@ -790,15 +796,32 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         append(logText())
     }
 
-    /** Reads the camera's settings over USB, so it runs on the camera thread, never the screen's. */
-    suspend fun loadDiagnostics(): String = withContext(cam) { diagnosticsText() }
+    /**
+     * The camera's settings for Diagnostics, read on the camera thread with a time limit: a camera
+     * that stopped answering (or a camera thread that is busy) must never hold Diagnostics up.
+     */
+    private suspend fun readCameraSettings(): String? {
+        val s = session ?: return null
+        if (s.cameraNotAnswering) return "  (not read: the camera stopped answering)\n"
+        val job = CoroutineScope(cam).async {
+            buildString {
+                try { s.describeAll().forEach { (k, v) -> appendLine("  $k = $v") } } catch (e: Exception) { appendLine("  (could not read: ${e.message})") }
+            }
+        }
+        return withTimeoutOrNull(4000) { job.await() } ?: run {
+            job.cancel()
+            "  (not read: the camera did not answer within 4 s)\n"
+        }
+    }
+
+    suspend fun loadDiagnostics(): String = diagnosticsText(readCameraSettings())
 
     fun saveDiagnostics() {
         val s = session
-        viewModelScope.launch(cam) {
+        viewModelScope.launch(Dispatchers.IO) {
             try {
                 val stamp = Storage.stamp()
-                val text = diagnosticsText()
+                val text = diagnosticsText(readCameraSettings())
                 val where = ArrayList<String>()
                 where += Storage.saveDocument(ctx, "spectral_live_diagnostics_$stamp.txt", "text/plain") { it.write(text.toByteArray()) }.where
                 if (s != null && s.info != null) {

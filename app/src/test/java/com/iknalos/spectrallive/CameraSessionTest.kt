@@ -217,7 +217,7 @@ class CameraSessionTest {
         val log = ArrayList<String>()
         streamsWith(link, cam, log)
         assertTrue("never refused", link.refused > 0)
-        assertTrue(log.toString(), log.any { "USB reads waiting: 64 x 64 KB" in it })
+        assertTrue(log.toString(), log.any { "USB reads waiting: 128 x 64 KB" in it })
     }
 
     @Test

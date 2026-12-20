@@ -57,10 +57,15 @@ class U3vStream(
          * Reads kept waiting on the image pipe: size and count, biggest first (a phone that refuses
          * big ones gets smaller ones). 8 MB waiting is over half a second of the dart's 141 MB/s.
          */
-        val READ_PLANS = listOf(256 * 1024 to 32, 128 * 1024 to 48, 64 * 1024 to 64, 16 * 1024 to 128)
+        val READ_PLANS = listOf(128 * 1024 to 64, 64 * 1024 to 128, 16 * 1024 to 256)
         /** fewer waiting reads than this is not enough to keep up: try a smaller size instead */
         const val MIN_WAITING = 8
-        /** empty reads in a row that mean the pipe failed (a real camera sends at most one between transfers) */
+        /**
+         * Only empty reads for this long means the pipe failed. When the dart cuts a picture short it
+         * sends empty packets until its next picture: the next leader ends that by itself, and a
+         * restart in the middle of it can leave the camera not answering at all.
+         */
+        const val STUCK_MS = 500L
         const val STUCK_EMPTY_RUN = 64
 
         private fun align(v: Long, a: Int): Long = (v + a - 1) / a * a
@@ -68,7 +73,7 @@ class U3vStream(
 
     /** size and number of the reads waiting on the image pipe while streaming ("" when stopped) */
     @Volatile var readPlan = ""; private set
-    private var reading = false
+    @Volatile var reading = false; private set
 
     var layout: StreamLayout? = null; private set
     /** a leader that arrived where a trailer was expected, kept for the next picture */
@@ -87,6 +92,9 @@ class U3vStream(
     @Volatile var quietSeconds = 0L; private set
     @Volatile var lastDataAt = 0L; private set
     private var emptyRun = 0
+    private var emptySince = 0L
+    /** empty reads in the picture being read (a cut-short picture) */
+    private var emptiesInFrame = 0
     /**
      * Set when the pipe only gives empty reads: a USB read that fails (endpoint halted, transfer
      * error) comes back from Android as an empty read, with no reason. The caller restarts the stream.
@@ -106,7 +114,10 @@ class U3vStream(
         readsDone++
         if (c.remaining() == 0) {
             readsEmpty++
-            if (++emptyRun >= STUCK_EMPTY_RUN) pipeStuck = true
+            emptiesInFrame++
+            val now = System.currentTimeMillis()
+            if (emptyRun++ == 0) emptySince = now
+            if (emptyRun >= STUCK_EMPTY_RUN && now - emptySince >= STUCK_MS) pipeStuck = true
         } else {
             emptyRun = 0
             lastDataAt = System.currentTimeMillis()
@@ -180,6 +191,7 @@ class U3vStream(
         stashedLeader = null
         emptyRun = 0
         pipeStuck = false
+        reading = false
         for ((size, count) in READ_PLANS) {
             val n = link.streamOpen(size, count)
             if (n >= MIN_WAITING || (n > 0 && size == READ_PLANS.last().first)) {
@@ -291,6 +303,7 @@ class U3vStream(
             skipped += m
         }
         val lb = ByteBuffer.wrap(leader, 0, n).order(ByteOrder.LITTLE_ENDIAN)
+        emptiesInFrame = 0
         val blockId = lb.getLong(8)
         val payloadType = if (n >= 20) lb.getShort(18).toInt() and 0xFFFF else 0
         trace = if (goodTraced < 2 || framesBad < 3)
@@ -313,7 +326,7 @@ class U3vStream(
             val c = next(1000)
                 ?: return bad(if (got < l.payloadBytes) "image data stopped after $got of ${l.payloadBytes} bytes (nothing for 1 s)"
                               else "no trailer after the image (nothing for 1 s)")
-            if (pipeStuck) return bad("the image pipe failed after $got of ${l.payloadBytes} image bytes: only empty USB reads (halted or a transfer error)")
+            if (pipeStuck) return bad("the image pipe failed after $got of ${l.payloadBytes} image bytes: only empty USB reads for $STUCK_MS ms (halted or a transfer error)")
             val m = c.remaining()
             traceChunk(c, m, packet)
             if (m == 0) continue                                    // empty packet closing a transfer
@@ -324,7 +337,8 @@ class U3vStream(
                 if (tPos < 0 && m < packet && m >= 12 && c.getInt(0) == LEADER_MAGIC) {
                     // the next picture began before this one ended
                     stashedLeader = ByteArray(minOf(m, leader.size)).also { c.get(it) }
-                    return bad("the next picture's leader came after $got of ${l.payloadBytes} image bytes")
+                    return bad("the camera cut the picture short at $got of ${l.payloadBytes} image bytes" +
+                        (if (emptiesInFrame > 0) " (then $emptiesInFrame empty reads)" else "") + "; the next picture began")
                 }
                 if (got + data > payload.size)
                     return bad("no trailer after the image ($got of ${l.payloadBytes} image bytes, then $m bytes starting 0x%08X)".format(c.getInt(0)))
@@ -347,7 +361,7 @@ class U3vStream(
         val valid = if (tn >= 28) tb.getLong(20) else got.toLong()
         if (tn < 16) return bad("trailer of only $tn bytes")
         if (tb.getLong(8) != blockId) return bad("trailer belongs to another frame")
-        if (status != 0) return bad("camera flagged the frame: ${U3vDevice.statusName(status)} ($got of ${l.payloadBytes} image bytes)")
+        if (status != 0) return bad("camera flagged the frame: ${U3vDevice.statusName(status)} (status 0x%04X, $got of ${l.payloadBytes} image bytes, valid $valid, $emptiesInFrame empty reads)".format(status))
         if (notImage) return bad("payload type 0x%04X is not an image".format(payloadType))
         val expected = w.toLong() * h * bitsPerPixel(pf) / 8
         if (expected > 0 && got < expected) return bad("incomplete frame ($got of $expected bytes)")
