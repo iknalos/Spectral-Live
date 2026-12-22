@@ -25,6 +25,8 @@ import com.iknalos.spectrallive.camera.CameraSession
 import com.iknalos.spectrallive.camera.CameraSettings
 import com.iknalos.spectrallive.camera.Frame
 import com.iknalos.spectrallive.camera.NOT_ANSWERING
+import com.iknalos.spectrallive.io.CrashRecord
+import com.iknalos.spectrallive.io.PhoneHealth
 import com.iknalos.spectrallive.io.Pictures
 import com.iknalos.spectrallive.io.ReadingsLog
 import com.iknalos.spectrallive.io.Storage
@@ -47,6 +49,7 @@ import com.iknalos.spectrallive.update.UpdateInfo
 import com.iknalos.spectrallive.update.Updater
 import com.iknalos.spectrallive.usb.AndroidUsbLink
 import com.iknalos.spectrallive.usb.U3vUsb
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -209,6 +212,10 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         }
         ContextCompat.registerReceiver(app, usbReceiver, f, ContextCompat.RECEIVER_NOT_EXPORTED)
         log("Spectral Live build ${BuildConfig.VERSION_CODE} (${BuildConfig.VERSION_NAME}), Android ${Build.VERSION.RELEASE}, ${Build.MANUFACTURER} ${Build.MODEL}")
+        // if the app closes because of an error, the next start shows why (the log itself lives in memory)
+        CrashRecord.install(app, "build ${BuildConfig.VERSION_CODE}") { logText() }
+        CrashRecord.lastExit(app)?.let { log("Last time the app ended: $it") }
+        CrashRecord.takeLast(app)?.let { rec -> rec.lines().forEach { log("  | $it") } }
         refreshSavedModels()
         prefs.getString("model", null)?.let { name ->
             val file = File(modelsDir, name)
@@ -216,6 +223,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch(Dispatchers.Default) { previewLoop() }
         viewModelScope.launch(Dispatchers.Default) { readLoop() }
+        viewModelScope.launch(Dispatchers.Default) { healthLoop() }
         checkForUpdates(manual = false)
     }
 
@@ -228,8 +236,35 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         connText = text
     }
 
+    /** the USB bandwidth limit chosen (bytes/s), or null for the camera's own setting */
+    private fun usbLimit(): Long? = prefs.getInt("usb_limit_mbps", 0).takeIf { it > 0 }?.let { it * 1_000_000L }
+
+    /**
+     * Sets the camera's USB bandwidth limit in MB/s (0 = leave the camera's own) and applies it now
+     * if the camera streams. For testing from a computer:
+     * adb shell am start -n com.iknalos.spectrallive/.MainActivity --ei usb_limit_mbps 80
+     */
+    fun setUsbLimit(mbps: Int) {
+        val mb = mbps.coerceIn(0, 1000)
+        prefs.edit().putInt("usb_limit_mbps", mb).apply()
+        log("USB bandwidth limit chosen: " + if (mb > 0) "$mb MB/s" else "the camera's own")
+        val s = session ?: return
+        s.usbLimitBps = usbLimit()
+        if (!s.streaming || !requestedExposure.isFinite()) return
+        viewModelScope.launch(cam) {
+            try {
+                val st = s.configure(requestedExposure, brain?.pkg?.blackLevel)
+                withContext(Dispatchers.Main) { settings = st }
+                log("Camera now: ${st.frameRate.ifEmpty { "?" }} pictures per second")
+            } catch (e: Exception) {
+                log("USB bandwidth limit not applied: ${e.message}")
+            }
+        }
+    }
+
     /** From MainActivity: opened by plugging in the camera, or with a model (.zip) / picture (.tiff) from another app. */
     fun onIntent(intent: Intent?) {
+        if (intent?.hasExtra("usb_limit_mbps") == true) setUsbLimit(intent.getIntExtra("usb_limit_mbps", 0))
         when (intent?.action) {
             UsbManager.ACTION_USB_DEVICE_ATTACHED -> intent.usbDevice()?.let { if (U3vUsb.isU3vCamera(it)) onAttached(it) }
             Intent.ACTION_VIEW, Intent.ACTION_SEND -> {
@@ -306,6 +341,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             try {
                 link = AndroidUsbLink(usb, d)
                 val s = CameraSession(link, ::log)
+                s.usbLimitBps = usbLimit()
                 s.open()
                 val range = try {
                     val n = listOf("ExposureTime", "ExposureTimeAbs").firstOrNull { s.nodes.has(it) }
@@ -491,6 +527,24 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         return Shot(pixels, width, height, e, gainDb, settling)
     }
 
+    private val health = PhoneHealth(app)
+
+    /** Every 30 s while the camera streams: how hard the phone works, and how the camera is doing. */
+    private suspend fun healthLoop() {
+        while (viewModelScope.isActive) {
+            delay(30_000)
+            try {
+                val line = health.line()
+                val s = session
+                if (s != null && s.streaming)
+                    log("Phone: $line | camera %.1f fps, %d received, %d broken, %d restarts, %d skipped while unpacking | %s"
+                        .format(s.fps, s.framesOk, s.framesBad, s.restarts, s.dropped, s.streamHealth))
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+            }
+        }
+    }
+
     private suspend fun previewLoop() {
         var lastBlock = -1L
         var lastStatus = 0L
@@ -520,8 +574,9 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                     withContext(Dispatchers.Main) { if (session === s && picture == null) preview = img }
                     previewErrors.ok()
                 }
-            } catch (e: Exception) {
-                previewErrors.fail("Preview: ${e.message}")
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                previewErrors.fail("Preview: $e")
             } finally {
                 f.release()
             }
@@ -599,8 +654,9 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                     withContext(Dispatchers.Main) { if (brain === b && picture == null) publish(r, b) }
                 }
                 readErrors.ok()
-            } catch (e: Exception) {
-                readErrors.fail("Reading failed: ${e.message}")
+            } catch (e: Throwable) {
+                if (e is CancellationException) throw e
+                readErrors.fail("Reading failed: ${e.message ?: e.toString()}")
                 withContext(Dispatchers.Main) { if (brain === b) reading = Reading(State.ERROR, "Reading failed: ${e.message}") }
             } finally {
                 f.release()
@@ -932,16 +988,17 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     fun diagnosticsText(cameraSettings: String? = null): String = buildString {
         appendLine("Spectral Live build ${BuildConfig.VERSION_CODE} (${BuildConfig.VERSION_NAME})")
         appendLine("Phone: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}")
+        try { appendLine("Phone now: ${health.line()}") } catch (_: Throwable) { }
         appendLine("Connection: $conn — $connText")
         val s = session
         if (s != null) {
-            appendLine("USB: ${s.usbSpeed ?: "?"}")
+            appendLine("USB: ${s.usbSpeed ?: "?"}; bandwidth limit chosen: ${usbLimit()?.let { "${it / 1_000_000} MB/s" } ?: "the camera's own"}")
             s.info?.let { i ->
                 appendLine("Camera: ${i.manufacturer} ${i.model}${if (i.family.isNotEmpty()) " (${i.family})" else ""}, serial ${i.serial}, version ${i.deviceVersion}")
                 appendLine("GenCP ${i.genCpVersion}, U3V ${i.u3vVersion}, max command ${i.maxCommandBytes} B, max reply ${i.maxAckBytes} B, stream channels ${i.streamChannels}, capability 0x%X".format(i.capability))
                 appendLine("Camera description: ${i.xmlFile} (${i.xmlBytes} bytes)")
             }
-            appendLine("Frames received ${s.framesOk}, broken ${s.framesBad}, skipped while unpacking ${s.dropped}, ${"%.1f".format(s.fps)} fps")
+            appendLine("Frames received ${s.framesOk}, broken ${s.framesBad}, skipped while unpacking ${s.dropped}, could not unpack ${s.unpackErrors}, ${"%.1f".format(s.fps)} fps")
             if (s.readPlan.isNotEmpty()) appendLine("USB reads waiting: ${s.readPlan}")
             val ago = if (s.lastFrameAt == 0L) "never" else "%.1f s ago".format((System.currentTimeMillis() - s.lastFrameAt) / 1000.0)
             appendLine("Last picture $ago; stream restarts ${s.restarts}; reader ${s.readerState}")

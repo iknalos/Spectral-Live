@@ -53,7 +53,28 @@ class FakeU3vCamera(
     private val stuckStopAtFrame: Long = -1,
     /** with [stuckStopAtFrame]: only a USB configuration reset frees it (halting the image pipe does not) */
     private val stuckNeedsConfigReset: Boolean = false,
+    /**
+     * Once, at this frame, the PHONE's side gets stuck (its USB memory used up by reads that never
+     * came back): the image pipe fails and every request fails ("sending failed") whatever is
+     * reset, until the connection is reopened ([reopen]).
+     */
+    private val hostStuckAtFrame: Long = -1,
+    /** the image data starts this long after the leader (a camera that sends the leader before it exposes) */
+    private val leaderLeadMs: Long = 0,
+    /** at this frame the leader gives an impossible picture size (100000 x 100000) */
+    private val badHeaderAtFrame: Long = -1,
 ) : UsbLink {
+
+    /** what [takeStreamBacklogPeak] reports: reads the phone found already full (set by tests) */
+    @Volatile var backlogToReport = 0
+    override fun takeStreamBacklogPeak(): Int = backlogToReport
+
+    /** the phone's side is stuck until [reopen] */
+    @Volatile var hostStuck = false; private set
+    private var hostStuckDone = false
+    @Volatile var reopens = 0; private set
+    private val delayMark = ByteArray(2)
+    private var delayEnds = 0L
 
     companion object {
         const val SBRM = 0x1000L
@@ -280,6 +301,7 @@ class FakeU3vCamera(
     override fun controlOut(data: ByteArray, len: Int, timeoutMs: Int): Int {
         if (closed) return -1
         if (frozen) { Thread.sleep(30); return -1 }       // the real one waits out the timeout first
+        if (hostStuck) { Thread.sleep(5); return -1 }     // the phone cannot even send it
         if (commandHeld) { Thread.sleep(30); return -1 }  // still busy with the held AcquisitionStop
         val b = ByteBuffer.wrap(data, 0, len).order(ByteOrder.LITTLE_ENDIAN)
         require(b.int == 0x43563355) { "bad command prefix" }
@@ -397,8 +419,11 @@ class FakeU3vCamera(
         val blockId = n + 1
         val leader = ByteBuffer.allocate(52).order(ByteOrder.LITTLE_ENDIAN)
         leader.putInt(0x4C563355).putShort(0).putShort(52).putLong(blockId).putShort(0).putShort(1)
-            .putLong(1_000_000L * n).putInt(pf).putInt(w).putInt(h).putInt(ox).putInt(oy).putShort(0).putShort(0)
+            .putLong(1_000_000L * n).putInt(pf).putInt(if (n == badHeaderAtFrame) 100_000 else w)
+            .putInt(if (n == badHeaderAtFrame) 100_000 else h).putInt(ox).putInt(oy).putShort(0).putShort(0)
         stream.addLast(leader.array())
+        if (n == hostStuckAtFrame && !hostStuckDone) { hostStuckDone = true; hostStuck = true; stream.addLast(haltMark) }
+        if (leaderLeadMs > 0) stream.addLast(delayMark)
         if (n == haltAtFrame && !haltDone) { haltDone = true; stream.addLast(haltMark) }
         if (n == freezeAtFrame) { frozen = true; stream.addLast(haltMark) }
         if (n == stuckStopAtFrame && !stuckDone) {
@@ -497,6 +522,18 @@ class FakeU3vCamera(
         while (n < len) {
             val c = stream.peekFirst() ?: break
             if (c === haltMark) { halted = true; stream.clear(); streamPos = 0; break }
+            if (c === delayMark) {
+                val now = System.currentTimeMillis()
+                if (delayEnds == 0L) delayEnds = now + leaderLeadMs
+                val left = delayEnds - now
+                if (left > 0) {
+                    if (n > 0) break
+                    Thread.sleep(minOf(left, timeoutMs.toLong()))
+                    if (System.currentTimeMillis() < delayEnds) return -1
+                }
+                stream.pollFirst(); delayEnds = 0L
+                continue
+            }
             if (c.isEmpty()) { stream.pollFirst(); streamPos = 0; zlp = true; break }   // empty packet ends the request
             if (streamPos == 0) {
                 val maxLeader = u32(SIRM + 0x18).toInt()
@@ -532,7 +569,7 @@ class FakeU3vCamera(
     var reads = 0L; private set
 
     override fun clearStreamHalt(): Boolean {
-        if (frozen) return false
+        if (frozen || hostStuck) return false
         if (halted) { halted = false; haltsCleared++ }
         return true
     }
@@ -558,7 +595,7 @@ class FakeU3vCamera(
     }
 
     override fun haltStream(): Boolean {
-        if (frozen || closed) return false
+        if (frozen || closed || hostStuck) return false
         haltRequests++
         halted = true; stream.clear(); streamPos = 0
         if (owing && !stuckNeedsConfigReset) releaseHeld()
@@ -567,10 +604,10 @@ class FakeU3vCamera(
 
     override fun resetStreamPipe(): Boolean = clearStreamHalt()
 
-    override fun resetControlPipe(): Boolean = !frozen && !closed
+    override fun resetControlPipe(): Boolean = !frozen && !closed && !hostStuck
 
     override fun resetConfiguration(): Boolean {
-        if (frozen || closed) return false
+        if (frozen || closed || hostStuck) return false
         configResets++
         owing = false
         commandHeld = false
@@ -584,9 +621,21 @@ class FakeU3vCamera(
     }
 
     override fun pipeStatus(): String =
-        if (frozen) "control out no answer (-1), control in no answer (-1), image no answer (-1)"
+        if (frozen || hostStuck) "control out no answer (-1), control in no answer (-1), image no answer (-1)"
         else "control out ok, control in ok, image ${if (halted) "HALTED" else "ok"}"
     override val streamMaxPacket = 1024
     override val speedName = "USB 3 (SuperSpeed, test)"
     override fun close() { closed = true }
+
+    /** a new connection: the phone's side starts over; the camera keeps its state (still acquiring) */
+    override fun reopen(): Boolean {
+        if (closed || frozen) return false
+        reopens++
+        hostStuck = false
+        halted = false
+        acks.clear()
+        stream.clear(); streamPos = 0
+        reqSize = 0
+        return true
+    }
 }

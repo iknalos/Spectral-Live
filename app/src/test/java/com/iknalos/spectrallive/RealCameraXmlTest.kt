@@ -39,6 +39,14 @@ class RealCameraXmlTest {
         println("Width writable while locked: ${n.isWritable("Width")}, PixelFormat writable: ${n.isWritable("PixelFormat")}")
         n.setInt("TLParamsLocked", 0)
         println("Width writable unlocked: ${n.isWritable("Width")}, PixelFormat writable: ${n.isWritable("PixelFormat")}")
+        // the USB bandwidth limit (build 12): an indexed value behind DeviceLinkSelector
+        n.setEnum("DeviceLinkThroughputLimitMode", "On")
+        assertEquals("On", n.getEnum("DeviceLinkThroughputLimitMode"))
+        println("DeviceLinkThroughputLimit ${n.typeOf("DeviceLinkThroughputLimit")}: ${n.describe("DeviceLinkThroughputLimit")}, " +
+            "min ${try { n.intMin("DeviceLinkThroughputLimit") } catch (e: Exception) { "ERROR ${e.message}" }}, " +
+            "max ${try { n.intMax("DeviceLinkThroughputLimit") } catch (e: Exception) { "ERROR ${e.message}" }}")
+        n.setInt("DeviceLinkThroughputLimit", 80_000_000)
+        assertEquals(80_000_000L, n.getInt("DeviceLinkThroughputLimit"))
         val broken = used.filter { n.has(it) && n.describe(it).startsWith("(") && !n.describe(it).startsWith("(not") }
         println("features that did not evaluate: $broken")
         assertTrue(n.has("PixelFormat"))

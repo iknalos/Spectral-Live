@@ -38,6 +38,27 @@ interface UsbLink {
     /** reads waiting on the stream pipe right now (-1 if unknown), for Diagnostics */
     val streamReadsWaiting: Int get() = -1
 
+    /**
+     * The most finished reads the app found already full, one after the other, when it came to
+     * take them, since the last call (then counting starts again). If it reaches the number of
+     * reads queued, no read was left for the camera: the phone fell behind, not the camera or the
+     * cable. 0 if unknown.
+     */
+    fun takeStreamBacklogPeak(): Int = 0
+
+    /**
+     * Stream reads that never came back after being cancelled: the phone's USB driver still holds
+     * them, and with them part of its limited USB memory. [reopen] frees them.
+     */
+    val abandonedReads: Int get() = 0
+
+    /**
+     * Closes the USB connection and opens it again (interfaces claimed again): the phone's side
+     * starts over as after unplugging, and every read its driver still held is freed. The camera
+     * itself is not reset. True if it worked.
+     */
+    fun reopen(): Boolean = false
+
     /** Clears a halt (stall) on the stream pipe; returns true if the camera accepted it. */
     fun clearStreamHalt(): Boolean
 

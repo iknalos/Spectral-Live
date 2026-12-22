@@ -54,10 +54,15 @@ class U3vStream(
         const val SIRM_TRANSFER2 = 0x28L
         const val SIRM_MAX_TRAILER = 0x2CL
         /**
-         * Reads kept waiting on the image pipe: size and count, biggest first (a phone that refuses
-         * big ones gets smaller ones). 8 MB waiting is over half a second of the dart's 141 MB/s.
+         * Reads kept waiting on the image pipe: size and count, most first (a phone that refuses
+         * them gets fewer or smaller ones). 12 MB waiting holds about 89 ms of the dart's 141 MB/s,
+         * so the phone may fall that far behind before the camera's own buffer (under 1 ms)
+         * overflows. It stays under the 16 MB most phones allow for USB in all, so the control
+         * pipe always has room.
          */
-        val READ_PLANS = listOf(128 * 1024 to 64, 64 * 1024 to 128, 16 * 1024 to 256)
+        val READ_PLANS = listOf(128 * 1024 to 96, 128 * 1024 to 64, 64 * 1024 to 128, 16 * 1024 to 256)
+        /** the dart's data rate while it sends a picture, to say how long the waiting reads last */
+        const val CAMERA_BYTES_PER_MS = 141_000.0
         /** fewer waiting reads than this is not enough to keep up: try a smaller size instead */
         const val MIN_WAITING = 8
         /**
@@ -73,6 +78,11 @@ class U3vStream(
 
     /** size and number of the reads waiting on the image pipe while streaming ("" when stopped) */
     @Volatile var readPlan = ""; private set
+    /** how many reads the phone accepted for the waiting queue (0 when stopped) */
+    @Volatile var readsQueued = 0; private set
+    /** most reads found already full at once since streaming started, in a good picture / in a broken one */
+    @Volatile var backlogWorstGood = 0; private set
+    @Volatile var backlogWorstBad = 0; private set
     @Volatile var reading = false; private set
 
     var layout: StreamLayout? = null; private set
@@ -105,7 +115,8 @@ class U3vStream(
         val ago = if (lastDataAt == 0L) "never" else "${System.currentTimeMillis() - lastDataAt} ms ago"
         val w = link.streamReadsWaiting
         return "reads finished $readsDone, empty $readsEmpty, 1 s waits with nothing $quietSeconds, last data $ago" +
-            (if (w >= 0 && reading) ", waiting now $w" else "")
+            (if (w >= 0 && reading) ", waiting now $w" else "") +
+            (if (readsQueued > 0) ", most reads full at once: $backlogWorstGood of $readsQueued in good pictures, $backlogWorstBad in broken ones" else "")
     }
 
     /** One finished read from the queue, counted; null on timeout. Flags [pipeStuck] on a run of empty reads. */
@@ -198,8 +209,10 @@ class U3vStream(
             val n = link.streamOpen(size, count)
             if (n >= MIN_WAITING || (n > 0 && size == READ_PLANS.last().first)) {
                 reading = true
+                readsQueued = n
                 readPlan = "$n x ${size / 1024} KB"
-                log("USB reads waiting: $readPlan (${n.toLong() * size / 1024} KB)" + if (n < count) "; the phone took $n of $count" else "")
+                log("USB reads waiting: $readPlan (${n.toLong() * size / 1024} KB, %.0f ms of picture)".format(n.toLong() * size / CAMERA_BYTES_PER_MS) +
+                    if (n < count) "; the phone took $n of $count" else "")
                 return
             }
             link.streamClose()
@@ -212,6 +225,7 @@ class U3vStream(
         if (!reading) return
         reading = false
         readPlan = ""
+        readsQueued = 0
         link.streamClose()
     }
 
@@ -275,8 +289,10 @@ class U3vStream(
      * Works on the finished reads of the queue ([startReading]): a read ends when full or at the
      * camera's short packet, so the leader and the trailer each come as a small read of their own,
      * unless the image ends on a whole packet: then the trailer finishes the last image read.
+     * [gapMs]: the longest pause inside a picture before it counts as broken (longer than the
+     * exposure, in case a camera sends the leader before it exposes).
      */
-    fun readFrame(timeoutMs: Int): RawFrame? {
+    fun readFrame(timeoutMs: Int, gapMs: Int = 1000): RawFrame? {
         val l = layout ?: throw IllegalStateException("stream not configured")
         if (!reading) throw IllegalStateException("startReading() first")
         if (pipeStuck) return null          // already reported; waiting for the stream to be restarted
@@ -306,6 +322,7 @@ class U3vStream(
         }
         val lb = ByteBuffer.wrap(leader, 0, n).order(ByteOrder.LITTLE_ENDIAN)
         emptiesInFrame = 0
+        link.takeStreamBacklogPeak()          // counting starts again with this picture
         val blockId = lb.getLong(8)
         val payloadType = if (n >= 20) lb.getShort(18).toInt() and 0xFFFF else 0
         trace = if (goodTraced < 2 || framesBad < 3)
@@ -325,9 +342,9 @@ class U3vStream(
         var got = 0
         var tn = 0
         while (true) {
-            val c = next(1000)
-                ?: return bad(if (got < l.payloadBytes) "image data stopped after $got of ${l.payloadBytes} bytes (nothing for 1 s)"
-                              else "no trailer after the image (nothing for 1 s)")
+            val c = next(gapMs)
+                ?: return bad(if (got < l.payloadBytes) "image data stopped after $got of ${l.payloadBytes} bytes (nothing for %.1f s)".format(gapMs / 1000.0)
+                              else "no trailer after the image (nothing for %.1f s)".format(gapMs / 1000.0))
             if (pipeStuck) return bad("the image pipe failed after $got of ${l.payloadBytes} image bytes: only empty USB reads for $STUCK_MS ms (halted or a transfer error)")
             val m = c.remaining()
             traceChunk(c, m, packet)
@@ -366,10 +383,15 @@ class U3vStream(
         if (status != 0) return bad("camera flagged the frame: ${U3vDevice.statusName(status)} (status 0x%04X, $got of ${l.payloadBytes} image bytes, valid $valid, $emptiesInFrame empty reads)".format(status))
         if (notImage) return bad("payload type 0x%04X is not an image".format(payloadType))
         val expected = w.toLong() * h * bitsPerPixel(pf) / 8
+        // a damaged header must never reach the unpacker (it sizes its buffer from it)
+        if (w <= 0 || h <= 0 || bitsPerPixel(pf) <= 0 || expected > payload.size)
+            return bad("the picture header gives an impossible size (${w}x$h, format 0x%08X, buffer ${payload.size} B)".format(pf))
         if (expected > 0 && got < expected) return bad("incomplete frame ($got of $expected bytes)")
         // the camera's own count of valid bytes: a picture it marks short must not be shown with old pixels in its tail
         if (expected > 0 && valid < expected) return bad("incomplete frame: the camera marked $valid of $expected bytes valid")
         framesOk++
+        val peak = link.takeStreamBacklogPeak()
+        if (peak > backlogWorstGood) backlogWorstGood = peak
         trace?.let { if (goodTraced < 2) { goodTraced++; traced++; log("Good picture $blockId (${w}x$h, $got B) read trace: $it") } }
         trace = null
         return RawFrame(blockId, pf, w, h, ox, oy, ts, payload, minOf(valid, got.toLong()).toInt(), status)
@@ -377,7 +399,22 @@ class U3vStream(
 
     private var lastBadLog = 0L
 
-    private fun bad(why: String): RawFrame? {
+    /**
+     * Who cut the picture, from the reads the phone found already full: all of them full means no
+     * read was left for the camera (the phone fell behind); reads still waiting means the camera
+     * or the USB link cut it, not the app.
+     */
+    private fun backlogNote(): String {
+        val q = readsQueued
+        if (q <= 0) return ""
+        val peak = link.takeStreamBacklogPeak()
+        if (peak > backlogWorstBad) backlogWorstBad = peak
+        return if (peak >= q - 1) " [phone fell behind: $peak of $q reads were already full, none was left for the camera]"
+        else " [reads were waiting (at most $peak of $q full): the camera or the USB link cut it, not the phone]"
+    }
+
+    private fun bad(whyIn: String): RawFrame? {
+        val why = whyIn + backlogNote()
         framesBad++
         lastProblem = why
         val now = System.currentTimeMillis()

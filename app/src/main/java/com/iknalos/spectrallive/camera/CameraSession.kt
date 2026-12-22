@@ -143,6 +143,8 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
     /** empty image buffers for the stream to read into */
     private val spare = ArrayBlockingQueue<ByteArray>(3)
     @Volatile var dropped = 0L; private set
+    /** pictures that could not be unpacked (skipped) */
+    @Volatile var unpackErrors = 0L; private set
     /**
      * Guards configure/start/stop/restart. A ReentrantLock, so the reader thread can wait for it
      * without ever blocking a stop() that is waiting for the reader (it polls [runGen] meanwhile).
@@ -170,6 +172,26 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
             val m = "$what: ${e.message}"
             problems += m
             log(m)
+        }
+    }
+
+    /**
+     * USB bandwidth limit the app sets, in bytes per second, or null to leave the camera's own.
+     * The dart then reads its sensor more slowly (fewer pictures per second at short exposures),
+     * so its tiny buffer fills more slowly and a hiccup on the USB link no longer overflows it
+     * ("payload data discarded"). Pixel values do not change. Applied by [configure].
+     */
+    @Volatile var usbLimitBps: Long? = null
+
+    private fun writeUsbLimit(problems: MutableList<String>) {
+        val want = usbLimitBps ?: return
+        if (!has("DeviceLinkThroughputLimit")) { problems += "USB bandwidth limit: the camera has none"; return }
+        attempt(problems, "USB bandwidth limit") {
+            if (has("DeviceLinkThroughputLimitMode") && nodes.getEnum("DeviceLinkThroughputLimitMode") != "On")
+                nodes.setEnum("DeviceLinkThroughputLimitMode", "On")
+            val v = want.coerceIn(nodes.intMin("DeviceLinkThroughputLimit"), nodes.intMax("DeviceLinkThroughputLimit"))
+            if (nodes.getInt("DeviceLinkThroughputLimit") != v) nodes.setInt("DeviceLinkThroughputLimit", v)
+            log("USB bandwidth limit %.0f MB/s".format(v / 1e6))
         }
     }
 
@@ -212,6 +234,7 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
                 ?: throw IllegalStateException("the camera offers no 12-bit format (has ${entries.joinToString()})")
             if (nodes.getEnum("PixelFormat") != want) nodes.setEnum("PixelFormat", want)
         }
+        writeUsbLimit(problems)
         if (has("AcquisitionMode")) attempt(problems, "Continuous acquisition") {
             if (nodes.getEnum("AcquisitionMode") != "Continuous") nodes.setEnum("AcquisitionMode", "Continuous")
         }
@@ -347,6 +370,7 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         "BinningVerticalMode", "PixelFormat", "ExposureMode", "ExposureAuto", "ExposureTime", "GainAuto", "GainSelector",
         "Gain", "BlackLevelSelector", "BlackLevel", "Gamma", "DefectPixelCorrectionMode", "AcquisitionMode",
         "AcquisitionFrameRateEnable", "AcquisitionFrameRate", "ResultingFrameRate", "PayloadSize", "TLParamsLocked",
+        "DeviceLinkThroughputLimitMode", "DeviceLinkThroughputLimit",
         "DeviceTemperature",
     )
 
@@ -369,6 +393,7 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         repeat(3) { spare.offer(ByteArray(stream.payloadBytes)) }
         if (has("TLParamsLocked")) try { nodes.setInt("TLParamsLocked", 1) } catch (e: Exception) { log("Lock settings: ${e.message}") }
         stream.enable()
+        freeStuckReads()
         // many reads waiting on the image pipe from now on, before the camera sends anything
         stream.startReading()
         streaming = true
@@ -451,7 +476,37 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         return if (e.isNaN()) 2500L else maxOf(2500L, (e * 3 / 1000).toLong() + 1000L)
     }
 
+    /** the longest pause inside one picture: a second, or the exposure and a second if that is longer */
+    private fun frameGapMs(): Int {
+        val e = settings.exposureUs
+        return if (e.isNaN()) 1000 else (e / 1000 + 1000).toLong().coerceIn(1000L, 61_000L).toInt()
+    }
+
     private fun nap(ms: Long) { try { Thread.sleep(ms) } catch (_: InterruptedException) { } }
+
+    /**
+     * Reads that never came back after a cancel still hold part of the phone's USB memory (16 MB
+     * on most phones). Queueing a new set on top could use it all up, and then even the camera's
+     * control requests fail ("sending failed") as if the camera were frozen. Reopening the USB
+     * connection gives that memory back.
+     */
+    private fun freeStuckReads() {
+        val n = link.abandonedReads
+        if (n <= 0) return
+        log("  $n USB reads did not come back after being cancelled; USB connection reopened: ${yesNo(link.reopen())}")
+        device.recoverControl()
+    }
+
+    /** The USB reader thread runs before everything else on the phone: it only takes reads and queues them again. */
+    private fun raiseReaderPriority() {
+        for (p in intArrayOf(-19, -16, -8)) {
+            try {
+                android.os.Process.setThreadPriority(p)
+                log("USB reader thread priority $p")
+                return
+            } catch (_: Throwable) { }
+        }
+    }
 
     /**
      * Reads pictures from USB without pause, open-ended until [stop]; hands each one over and goes
@@ -459,6 +514,7 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
      * restarted by itself, with growing pauses between tries while it keeps failing.
      */
     private fun readLoop(gen: Long) {
+        raiseReaderPriority()
         dropped = 0
         lastFrameAt = 0L
         var misses = 0
@@ -468,6 +524,8 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         var lastProbe = 0L
         var lastLogged: String? = null
         var repeats = 0
+        var reopenTried = false
+        var crashes = 0
         fun live() = streaming && gen == runGen
         fun tryRestart(why: String) {
             val ok = restartStream(gen, why)
@@ -477,15 +535,24 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
             nextRestartAt = now + if (ok) maxOf(backoff, quietLimitMs()) else maxOf(backoff, U3vDevice.SILENT_MS + 1000)
             backoff = (backoff * 2).coerceAtMost(10_000L)
         }
-        while (live()) {
+        while (live()) try {
             if (cameraNotAnswering) {
                 fps = 0.0
                 val now = System.currentTimeMillis()
                 if (now - lastProbe >= 10_000) {
                     lastProbe = now
+                    if (!reopenTried) {
+                        // what unplugging does on the phone's side, once: it frees every USB read and
+                        // buffer the phone still held for the camera
+                        reopenTried = true
+                        stream.stopReading()
+                        log("USB connection reopened: ${yesNo(link.reopen())}")
+                        device.recoverControl()
+                    }
                     if (device.probe()) {
                         log("The camera answers again")
                         cameraNotAnswering = false
+                        reopenTried = false
                         restartFailures = 0
                         lastError = null
                         nextRestartAt = 0L
@@ -501,7 +568,7 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
                 continue
             }
             val raw = try {
-                stream.readFrame(500)
+                stream.readFrame(500, frameGapMs())
             } catch (e: Throwable) {
                 val msg = e.message ?: e.toString()
                 lastError = msg
@@ -541,6 +608,11 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
                 // the unpacker is still busy with an older picture: drop that one, keep the newest
                 handoff.poll()?.let { old -> dropped++; recycle(old.data) }
             }
+        } catch (t: Throwable) {
+            // nothing may end this thread but stop(): an uncaught error here would close the app
+            if (++crashes <= 3) log("USB reader error (kept running): $t\n" + t.stackTraceToString().lines().take(6).joinToString("\n"))
+            if (t is OutOfMemoryError) { spare.clear(); pool.clear() }
+            nap(50)
         }
     }
 
@@ -572,6 +644,7 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
                 val level = stopAcquisitionRecovering(halted)
                 stream.disable()
                 stream.stopReading()
+                if (level < 3) freeStuckReads()
                 // both sides of the image pipe back to a clean start (halt cleared, sequence 0)
                 val reset = if (halted || level > 0) link.resetStreamPipe() else null
                 if (level >= 2) {
@@ -615,7 +688,8 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
     /**
      * AcquisitionStop, with resets while the camera does not take it: (1) image pipe halted (if
      * not done already) and control pipe reset, one more try; (2) the USB configuration reset, one
-     * more try. Returns the level that worked (0 = none needed); throws if nothing got through.
+     * more try; (3) the USB connection reopened, one more try. Returns the level that worked
+     * (0 = none needed); throws if nothing got through.
      */
     private fun stopAcquisitionRecovering(imageHalted: Boolean): Int {
         if (!has("AcquisitionStop")) return 0
@@ -634,8 +708,17 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         log("  USB configuration reset: ${yesNo(link.resetConfiguration())}")
         device.recoverControl()
         log("  pipes: ${link.pipeStatus().ifEmpty { "status unknown" }}")
+        try { nodes.execute("AcquisitionStop"); return 2 } catch (e: Exception) {
+            if (!notAnswering(e)) throw e
+            log("  AcquisitionStop: ${e.message}")
+        }
+        // (3) the phone's side from scratch, as unplugging does: frees every read and buffer the
+        // phone's USB driver still held (a full USB memory fails every request like a frozen camera)
+        log("  USB connection reopened: ${yesNo(link.reopen())}")
+        device.recoverControl()
+        log("  pipes: ${link.pipeStatus().ifEmpty { "status unknown" }}")
         nodes.execute("AcquisitionStop")
-        return 2
+        return 3
     }
 
     private fun recycle(buf: ByteArray) {
@@ -649,6 +732,14 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         while (streaming && gen == runGen) {
             val raw = try { handoff.poll(200, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { null } ?: continue
             try { process(raw, times, seenGen, settleLeft).let { (g, s) -> seenGen = g; settleLeft = s } }
+            catch (t: Throwable) {
+                // one picture that cannot be unpacked must not close the app (an uncaught error on
+                // this thread would): skip it and carry on with the next
+                unpackErrors++
+                lastError = "A picture could not be unpacked: $t"
+                if (unpackErrors <= 3) log("Unpack error (picture skipped): $t\n" + t.stackTraceToString().lines().take(6).joinToString("\n"))
+                if (t is OutOfMemoryError) pool.clear()
+            }
             finally { recycle(raw.data) }
         }
         latestRef.getAndSet(null)?.release()

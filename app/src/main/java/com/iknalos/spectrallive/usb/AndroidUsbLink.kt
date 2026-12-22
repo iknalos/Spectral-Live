@@ -36,8 +36,9 @@ object U3vUsb {
 }
 
 /** [UsbLink] over Android's USB host API. The phone must have been granted permission for [device]. */
-class AndroidUsbLink(manager: UsbManager, val device: UsbDevice) : UsbLink {
-    private val conn: UsbDeviceConnection
+class AndroidUsbLink(private val manager: UsbManager, val device: UsbDevice) : UsbLink {
+    /** replaced by [reopen]; calls on a closed connection fail (-1) and are tried again by their callers */
+    @Volatile private var conn: UsbDeviceConnection
     private val ctrlIf: UsbInterface
     private val streamIf: UsbInterface
     private val ctrlOut: UsbEndpoint
@@ -75,6 +76,18 @@ class AndroidUsbLink(manager: UsbManager, val device: UsbDevice) : UsbLink {
     private var waiting = 0
     override val streamReadsWaiting: Int get() = waiting
 
+    // backlog: reads that were already finished when the app came to take them. While the app
+    // keeps up, each read is still filling when it is asked for, and the wait for it is about a
+    // millisecond (128 KB at 141 MB/s); a read taken at once was finished before the app got to it.
+    private var readyRun = 0
+    @Volatile private var backlogPeak = 0
+    override fun takeStreamBacklogPeak(): Int = synchronized(streamLock) { val p = backlogPeak; backlogPeak = readyRun; p }
+
+    @Volatile private var abandoned = 0
+    override val abandonedReads: Int get() = abandoned
+    /** the reads that never came back, kept referenced until the connection is reopened or closed */
+    private val abandonedHeld = ArrayList<UsbRequest>()
+
     override fun streamOpen(size: Int, count: Int): Int = synchronized(streamLock) {
         closeRequests()
         var queued = 0
@@ -95,15 +108,20 @@ class AndroidUsbLink(manager: UsbManager, val device: UsbDevice) : UsbLink {
         if (requests.isEmpty()) throw U3vException("The image reads are not running")
         held?.let { h -> held = null; requeue(h) }
         var r: UsbRequest
+        val t0 = System.nanoTime()
         do {
             r = try {
                 conn.requestWait(timeoutMs.coerceAtLeast(1).toLong())
             } catch (_: TimeoutException) {
+                readyRun = 0
                 return null
             } ?: throw U3vException("The camera's image pipe failed (unplugged?)")
             val ours = requests.contains(r)
             if (!ours) r.close()                                // left over from an earlier run
         } while (!ours)
+        if (System.nanoTime() - t0 < READY_NS) {
+            if (++readyRun > backlogPeak) backlogPeak = readyRun
+        } else readyRun = 0
         waiting--
         held = r
         val b = r.clientData as ByteBuffer
@@ -134,9 +152,35 @@ class AndroidUsbLink(manager: UsbManager, val device: UsbDevice) : UsbLink {
             r.close()
         }
         // reads that never came back stay allocated until the connection closes: closing them now
-        // could let the kernel write into freed memory
+        // could let the kernel write into freed memory. They still count against the phone's USB
+        // memory (16 MB on most phones), so the caller reopens the connection ([abandonedReads]).
+        if (waiting > 0) { abandoned += waiting; abandonedHeld += requests }
         requests = HashSet()
         waiting = 0
+        readyRun = 0
+    }
+
+    override fun reopen(): Boolean = synchronized(streamLock) {
+        closeRequests()
+        val old = conn
+        try { old.releaseInterface(streamIf) } catch (_: Exception) { }
+        try { old.releaseInterface(ctrlIf) } catch (_: Exception) { }
+        // closing the connection makes the kernel take back every read it still held
+        try { old.close() } catch (_: Exception) { }
+        abandoned = 0
+        abandonedHeld.clear()
+        val c = try { manager.openDevice(device) } catch (_: Exception) { null } ?: return false
+        if (!c.claimInterface(ctrlIf, true) || !c.claimInterface(streamIf, true)) {
+            try { c.close() } catch (_: Exception) { }
+            return false
+        }
+        conn = c
+        true
+    }
+
+    private companion object {
+        /** a read handed over faster than this was already finished (a waited-for one takes about 1 ms) */
+        const val READY_NS = 150_000L
     }
 
     /** a standard endpoint request over endpoint 0: CLEAR_FEATURE (1) or SET_FEATURE (3) of ENDPOINT_HALT */

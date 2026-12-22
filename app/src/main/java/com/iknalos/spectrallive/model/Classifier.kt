@@ -28,6 +28,9 @@ class OnnxEngine(pkg: ModelPackage) : ProbabilityEngine {
     init {
         session = OrtSession.SessionOptions().use { opts ->
             opts.setIntraOpNumThreads(4)
+            // idle worker threads sleep instead of spinning on the CPU between readings: same
+            // answers, less heat, and the CPU stays free for the camera's USB reader
+            try { opts.addConfigEntry("session.intra_op.allow_spinning", "0") } catch (_: Exception) { }
             opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             env.createSession(pkg.onnx, opts)
         }
