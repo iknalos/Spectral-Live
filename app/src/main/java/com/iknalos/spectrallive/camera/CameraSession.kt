@@ -5,6 +5,7 @@ import com.iknalos.spectrallive.usb.DeviceInfo
 import com.iknalos.spectrallive.usb.Pfnc
 import com.iknalos.spectrallive.usb.RawFrame
 import com.iknalos.spectrallive.usb.U3vDevice
+import com.iknalos.spectrallive.usb.U3vException
 import com.iknalos.spectrallive.usb.U3vStream
 import com.iknalos.spectrallive.usb.UsbLink
 import com.iknalos.spectrallive.usb.unpackTo12
@@ -392,7 +393,7 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         // buffers ready before the first picture (a 10 MB allocation between reads is a pause too)
         repeat(3) { spare.offer(ByteArray(stream.payloadBytes)) }
         if (has("TLParamsLocked")) try { nodes.setInt("TLParamsLocked", 1) } catch (e: Exception) { log("Lock settings: ${e.message}") }
-        stream.enable()
+        enableStream()
         freeStuckReads()
         // many reads waiting on the image pipe from now on, before the camera sends anything
         stream.startReading()
@@ -654,7 +655,7 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
                     bump(readBack(settings.problems))
                 }
                 stream.drain()
-                stream.enable()
+                enableStream()
                 stream.startReading()
                 nodes.execute("AcquisitionStart")
                 quietFrom = System.currentTimeMillis()
@@ -682,6 +683,21 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
     }
 
     private fun yesNo(b: Boolean) = if (b) "yes" else "no"
+
+    /**
+     * Stream on. A camera whose image pipe is still halted refuses it ("stream endpoint halted":
+     * the real dart did, after the app had halted the pipe to drop a cut picture): the halt is then
+     * cleared on the camera with CLEAR_FEATURE(ENDPOINT_HALT) and stream on is sent again.
+     */
+    private fun enableStream() {
+        try {
+            stream.enable()
+        } catch (e: U3vException) {
+            if ("halted" !in (e.message ?: "")) throw e
+            log("  stream on refused (image pipe still halted); halt cleared on the camera: ${yesNo(link.clearStreamHalt())}")
+            stream.enable()
+        }
+    }
 
     private fun notAnswering(e: Exception) = (e.message ?: "").contains("did not answer")
 

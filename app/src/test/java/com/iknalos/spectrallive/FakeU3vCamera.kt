@@ -365,7 +365,9 @@ class FakeU3vCamera(
             R_ACQSTART -> { if (v == 1L) { acquiring = true; silent = false; stream.clear(); streamPos = 0 }; return 0 }
             R_ACQSTOP -> { if (v == 1L) acquiring = false; return 0 }
             SIRM + 0x18, SIRM + 0x1C, SIRM + 0x20, SIRM + 0x24, SIRM + 0x28, SIRM + 0x2C -> if (siEnabled()) return 0x800F
-            SIRM + 0x04 -> if (v and 1L == 0L) { stream.clear(); streamPos = 0 }
+            // like the real dart: while its image pipe is halted, "stream on/off" is refused
+            // (status 0xA002, stream endpoint halted) until CLEAR_FEATURE(ENDPOINT_HALT)
+            SIRM + 0x04 -> { if (halted) return 0xA002; if (v and 1L == 0L) { stream.clear(); streamPos = 0 } }
         }
         if (addr == R_WIDTH && (v > sensorWidth || v % 8 != 0L)) return 0x8002
         data.copyInto(mem, addr.toInt())
@@ -602,7 +604,8 @@ class FakeU3vCamera(
         return true
     }
 
-    override fun resetStreamPipe(): Boolean = clearStreamHalt()
+    /** SET_INTERFACE: resets the phone's side only; the real dart stayed halted after it (build 12 log) */
+    override fun resetStreamPipe(): Boolean = !frozen && !closed && !hostStuck
 
     override fun resetControlPipe(): Boolean = !frozen && !closed && !hostStuck
 

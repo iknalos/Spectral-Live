@@ -114,4 +114,21 @@ class BuildTwelveTest {
         }
         assertTrue(log.toString(), log.any { "impossible size (100000x100000" in it })
     }
+
+    @Test
+    fun cameraThatRefusesStreamOnWhileHaltedIsClearedAndStreamsAgain() {
+        // build 12 on the phone: the pipe failed, the app halted it to drop the cut picture, and
+        // every restart then got "stream endpoint halted" for "stream on": streaming never resumed
+        val cam = FakeU3vCamera(haltAtFrame = 3)
+        val log = Collections.synchronizedList(ArrayList<String>())
+        val s = session(cam, log)
+        try {
+            waitFrame(s, after = 6, ms = 15_000).release()
+            assertEquals("restarts", 1, s.restarts)
+        } finally {
+            s.stop()
+        }
+        assertTrue(log.toString(), log.any { "stream on refused (image pipe still halted); halt cleared on the camera: yes" in it })
+        assertTrue(log.toString(), log.none { "restart failed" in it })
+    }
 }

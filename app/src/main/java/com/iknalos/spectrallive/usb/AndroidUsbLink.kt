@@ -191,12 +191,15 @@ class AndroidUsbLink(private val manager: UsbManager, val device: UsbDevice) : U
 
     override fun haltStream(): Boolean = haltFeature(0x03, streamEp)
 
-    // SET_INTERFACE makes Linux reset the pipes on the phone's side as well (a bare CLEAR_FEATURE
-    // only resets the camera's side); a camera that refuses SET_INTERFACE for a one-setting
-    // interface gets the halts cleared on both sides by the kernel instead
+    // SET_INTERFACE resets the pipe on the phone's side; then CLEAR_FEATURE(ENDPOINT_HALT) every
+    // time: the dart stayed halted after SET_INTERFACE alone and refused "stream on" with
+    // "stream endpoint halted" (build 12 on the phone). Linux resets the phone's side of the pipe
+    // after a CLEAR_FEATURE(HALT) sent through usbfs too.
     override fun resetStreamPipe(): Boolean = synchronized(streamLock) {
         closeRequests()
-        conn.setInterface(streamIf) || clearStreamHalt()
+        val set = conn.setInterface(streamIf)
+        val cleared = clearStreamHalt()
+        set || cleared
     }
 
     override fun resetControlPipe(): Boolean =
