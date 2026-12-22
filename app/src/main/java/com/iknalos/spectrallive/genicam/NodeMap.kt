@@ -420,7 +420,7 @@ internal class GNode(
 
     fun intMin(): Long = deep {
         when (type) {
-            "Integer" -> intProp("Min", "pMin") ?: ptrNode("pValue")?.intMin() ?: Long.MIN_VALUE
+            "Integer" -> intProp("Min", "pMin") ?: (ptrNode("pValue") ?: indexedTarget())?.intMin() ?: Long.MIN_VALUE
             "IntReg", "MaskedIntReg", "StructEntry" -> if (signed()) {
                 val bits = if (type == "IntReg") length() * 8 else bitRange().let { it.second - it.first + 1 }
                 if (bits >= 64) Long.MIN_VALUE else -(1L shl (bits - 1))
@@ -432,7 +432,7 @@ internal class GNode(
 
     fun intMax(): Long = deep {
         when (type) {
-            "Integer" -> intProp("Max", "pMax") ?: ptrNode("pValue")?.intMax() ?: Long.MAX_VALUE
+            "Integer" -> intProp("Max", "pMax") ?: (ptrNode("pValue") ?: indexedTarget())?.intMax() ?: Long.MAX_VALUE
             "IntReg", "MaskedIntReg", "StructEntry" -> {
                 val bits = if (type == "IntReg") length() * 8 else bitRange().let { it.second - it.first + 1 }
                 if (signed()) (if (bits >= 64) Long.MAX_VALUE else (1L shl (bits - 1)) - 1)
@@ -445,7 +445,7 @@ internal class GNode(
 
     fun intInc(): Long = deep {
         when (type) {
-            "Integer" -> intProp("Inc", "pInc") ?: ptrNode("pValue")?.let { if (it.type == "Integer") it.intInc() else 1L } ?: 1L
+            "Integer" -> intProp("Inc", "pInc") ?: (ptrNode("pValue") ?: indexedTarget())?.let { if (it.type == "Integer") it.intInc() else 1L } ?: 1L
             else -> 1L
         }
     }

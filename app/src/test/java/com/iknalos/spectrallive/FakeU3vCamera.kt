@@ -102,6 +102,13 @@ class FakeU3vCamera(
         const val R_TLLOCK = 0x8050L
         const val R_BLACK = 0x8054L          // float
         const val R_GAMMA = 0x8058L          // float, must stay untouched
+        const val R_TLMODE = 0x8060L         // bandwidth limit mode: 0 Off, 1 On
+        const val R_TLLIMIT = 0x8064L        // bandwidth limit, bytes per second
+        const val R_TLMAX = 0x8068L          // the largest limit the camera takes (off its step, like the dart's)
+        const val R_TEMP = 0x806CL           // float, degrees C
+        const val TL_MIN = 8_000_000L
+        const val TL_INC = 10_000L
+        const val TL_MAX = 163_412_345L
 
         const val PACKET = 1024             // USB 3 bulk packet size
         const val MONO8 = 0x01080001
@@ -196,6 +203,21 @@ class FakeU3vCamera(
     <FloatReg Name="GammaReg"><Address>0x8058</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></FloatReg>
     <SwissKnife Name="ResultingFrameRate"><pVariable Name="E">ExposureTime</pVariable><Formula>1000000 / (E + 1000)</Formula><Unit>Hz</Unit></SwissKnife>
   </Group>
+  <Group Comment="USB link: the limit is an indexed value with its range one node further, like the dart's">
+    <Enumeration Name="DeviceLinkThroughputLimitMode">
+      <EnumEntry Name="Off"><Value>0</Value></EnumEntry>
+      <EnumEntry Name="On"><Value>1</Value></EnumEntry>
+      <pValue>TlModeReg</pValue>
+    </Enumeration>
+    <IntReg Name="TlModeReg"><Address>0x8060</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+    <Integer Name="LinkIndex"><Value>0</Value><Min>0</Min><Max>1</Max></Integer>
+    <Integer Name="DeviceLinkThroughputLimit"><pIndex>LinkIndex</pIndex><pValueIndexed Index="0">TlLimit</pValueIndexed><ValueDefault>0</ValueDefault><Unit>Bps</Unit></Integer>
+    <Integer Name="TlLimit"><pValue>TlLimitReg</pValue><Min>8000000</Min><pMax>TlLimitMax</pMax><Inc>10000</Inc></Integer>
+    <IntReg Name="TlLimitReg"><Address>0x8064</Address><Length>4</Length><AccessMode>RW</AccessMode><pPort>Device</pPort></IntReg>
+    <IntReg Name="TlLimitMax"><Address>0x8068</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort></IntReg>
+    <Float Name="DeviceTemperature"><pValue>TempReg</pValue><Unit>C</Unit></Float>
+    <FloatReg Name="TempReg"><Address>0x806C</Address><Length>4</Length><AccessMode>RO</AccessMode><pPort>Device</pPort></FloatReg>
+  </Group>
   <StringReg Name="DeviceModelName"><Address>0x44</Address><Length>64</Length><AccessMode>RO</AccessMode><pPort>Device</pPort></StringReg>
   <StringReg Name="DeviceSerialNumber"><Address>0x144</Address><Length>64</Length><AccessMode>RO</AccessMode><pPort>Device</pPort></StringReg>
   <Port Name="Device"/>
@@ -269,12 +291,19 @@ class FakeU3vCamera(
         bb.putDouble(R_GAIN.toInt(), 6.0)
         bb.putFloat(R_BLACK.toInt(), 0f)
         bb.putFloat(R_GAMMA.toInt(), 0.7f)
+        bb.putInt(R_TLMODE.toInt(), 1)
+        bb.putInt(R_TLLIMIT.toInt(), 163_000_000)
+        bb.putInt(R_TLMAX.toInt(), TL_MAX.toInt())
+        bb.putFloat(R_TEMP.toInt(), 41.5f)
     }
 
     private fun xmlText(): String = if (!dartLock) XML else XML.replace(
         "<Integer Name=\"TLParamsLocked\"><pValue>TLLockReg</pValue><Min>0</Min><Max>1</Max></Integer>",
         "<Integer Name=\"TLParamsLocked\"><pValue>nAF13</pValue><Min>0</Min><Max>1</Max></Integer>" +
             "<Integer Name=\"nAF13\"><Value>0</Value></Integer>").also { require(it != XML) }
+
+    /** bandwidth limits the camera refused */
+    val refusedLimits: MutableList<Long> = java.util.Collections.synchronizedList(ArrayList())
 
     fun u32(a: Long) = bb.getInt(a.toInt()).toLong() and 0xFFFFFFFFL
     private fun siEnabled() = u32(SIRM + 4) and 1L == 1L
@@ -359,7 +388,9 @@ class FakeU3vCamera(
         val locked = u32(R_TLLOCK) != 0L
         when (addr) {
             R_WIDTH, R_HEIGHT, R_OFFX, R_OFFY, R_BINH, R_BINV, R_BINMODES, R_PIXFMT -> if (locked) return 0x8006
-            R_WMAX, R_HMAX -> return 0x8004
+            R_WMAX, R_HMAX, R_TLMAX, R_TEMP -> return 0x8004
+            // like the dart: a limit off its range or step is an invalid parameter
+            R_TLLIMIT -> if (v < TL_MIN || v > TL_MAX || (v - TL_MIN) % TL_INC != 0L) { refusedLimits += v; return 0x8002 }
             R_EXPRAW -> if (u32(R_EXPAUTO) != 0L) return 0x8006
             R_GAIN -> if (u32(R_GAINAUTO) != 0L) return 0x8006
             R_ACQSTART -> { if (v == 1L) { acquiring = true; silent = false; stream.clear(); streamPos = 0 }; return 0 }

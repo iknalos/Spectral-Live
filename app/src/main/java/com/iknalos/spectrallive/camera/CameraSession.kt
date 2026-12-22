@@ -183,18 +183,53 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
      * ("payload data discarded"). Pixel values do not change. Applied by [configure].
      */
     @Volatile var usbLimitBps: Long? = null
+    private var limitLogged = false
 
+    /**
+     * The camera's USB bandwidth limit: null leaves the camera's own setting, a negative value turns
+     * the limit off (the camera sends each picture as fast as the link allows), a positive one is
+     * the limit in bytes per second, kept inside the camera's range and on its step.
+     */
     private fun writeUsbLimit(problems: MutableList<String>) {
         val want = usbLimitBps ?: return
         if (!has("DeviceLinkThroughputLimit")) { problems += "USB bandwidth limit: the camera has none"; return }
         attempt(problems, "USB bandwidth limit") {
-            if (has("DeviceLinkThroughputLimitMode") && nodes.getEnum("DeviceLinkThroughputLimitMode") != "On")
+            val modeNode = has("DeviceLinkThroughputLimitMode")
+            if (want < 0) {
+                if (!modeNode) throw IllegalStateException("the camera cannot turn its limit off")
+                if (nodes.getEnum("DeviceLinkThroughputLimitMode") != "Off") nodes.setEnum("DeviceLinkThroughputLimitMode", "Off")
+                log("USB bandwidth limit off (the camera sends as fast as the link allows)")
+                return@attempt
+            }
+            if (modeNode && nodes.getEnum("DeviceLinkThroughputLimitMode") != "On")
                 nodes.setEnum("DeviceLinkThroughputLimitMode", "On")
-            val v = want.coerceIn(nodes.intMin("DeviceLinkThroughputLimit"), nodes.intMax("DeviceLinkThroughputLimit"))
+            val v = onStep(want, nodes.intMin("DeviceLinkThroughputLimit"), nodes.intMax("DeviceLinkThroughputLimit"),
+                nodes.intInc("DeviceLinkThroughputLimit"))
             if (nodes.getInt("DeviceLinkThroughputLimit") != v) nodes.setInt("DeviceLinkThroughputLimit", v)
-            log("USB bandwidth limit %.0f MB/s".format(v / 1e6))
+            log("USB bandwidth limit %.2f MB/s".format(v / 1e6))
         }
     }
+
+    /** the camera's temperature now, or null when it has none or is busy (never waits for the lock) */
+    fun temperatureNow(): String? {
+        if (!lock.tryLock()) return null
+        try {
+            val n = listOf("DeviceTemperature", "TemperatureAbs").firstOrNull { has(it) } ?: return null
+            return "%.1f °C".format(nodes.getFloat(n))
+        } catch (_: Exception) {
+            return null
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    /** the camera's bandwidth limit as it is now, for the log: "On, 163.00 MB/s (at most 163.84)" */
+    fun usbLimitNow(): String = try {
+        val mode = if (has("DeviceLinkThroughputLimitMode")) nodes.getEnum("DeviceLinkThroughputLimitMode") else "?"
+        if (!has("DeviceLinkThroughputLimit")) "none" else "%s, %.2f MB/s (camera allows %.2f to %.2f)".format(mode,
+            nodes.getInt("DeviceLinkThroughputLimit") / 1e6, nodes.intMin("DeviceLinkThroughputLimit") / 1e6,
+            nodes.intMax("DeviceLinkThroughputLimit") / 1e6)
+    } catch (e: Exception) { "unknown (${e.message})" }
 
     fun configure(exposureUs: Double, blackLevel: Double?): CameraSettings = lock.withLock {
         val problems = ArrayList<String>()
@@ -235,6 +270,7 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
                 ?: throw IllegalStateException("the camera offers no 12-bit format (has ${entries.joinToString()})")
             if (nodes.getEnum("PixelFormat") != want) nodes.setEnum("PixelFormat", want)
         }
+        if (!limitLogged) { limitLogged = true; log("USB bandwidth limit as the camera had it: ${usbLimitNow()}") }
         writeUsbLimit(problems)
         if (has("AcquisitionMode")) attempt(problems, "Continuous acquisition") {
             if (nodes.getEnum("AcquisitionMode") != "Continuous") nodes.setEnum("AcquisitionMode", "Continuous")
@@ -635,6 +671,8 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
             lastError = "Restarting the camera stream ($why)"
             try {
                 if (halted) {
+                    // read before anything is changed: did the camera halt its own image pipe?
+                    log("  pipes at the cut, before any reset: ${link.pipeStatus().ifEmpty { "status unknown" }}")
                     // The camera still owes the rest of the cut picture, and it held AcquisitionStop
                     // until it could send it: the real dart stopped answering like this. Halting its
                     // image pipe first makes it drop that picture (USB3 Vision); the reads are still
@@ -816,4 +854,17 @@ class CameraSession(private val link: UsbLink, private val log: (String) -> Unit
         fun gainDb(factor: Double) = 20.0 * log10(factor)
         fun nearlyEqual(a: Double, b: Double, rel: Double = 1e-4) = abs(a - b) <= rel * maxOf(abs(a), abs(b), 1.0)
     }
+}
+
+/**
+ * [v] kept inside [min]..[max] and on the camera's step [inc] counted from [min], rounded down so it
+ * never passes the value asked for (a camera refuses a value off its step).
+ */
+internal fun onStep(v: Long, min: Long, max: Long, inc: Long): Long {
+    if (inc <= 1L || max < min) return v.coerceIn(min, maxOf(min, max))
+    val span = max - min
+    if (span < 0) return v.coerceIn(min, max)          // overflow: a node without real limits
+    val top = min + span / inc * inc
+    val c = v.coerceIn(min, top)
+    return min + (c - min) / inc * inc
 }

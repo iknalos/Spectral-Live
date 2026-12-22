@@ -236,18 +236,20 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         connText = text
     }
 
-    /** the USB bandwidth limit chosen (bytes/s), or null for the camera's own setting */
-    private fun usbLimit(): Long? = prefs.getInt("usb_limit_mbps", 0).takeIf { it > 0 }?.let { it * 1_000_000L }
+    /** the USB bandwidth limit chosen: null = the camera's own setting, negative = off, else bytes per second */
+    private fun usbLimit(): Long? = prefs.getInt("usb_limit_mbps", 0).let { mb ->
+        when { mb > 0 -> mb * 1_000_000L; mb < 0 -> -1L; else -> null }
+    }
 
     /**
-     * Sets the camera's USB bandwidth limit in MB/s (0 = leave the camera's own) and applies it now
-     * if the camera streams. For testing from a computer:
+     * Sets the camera's USB bandwidth limit in MB/s (0 = leave the camera's own, -1 = limit off) and
+     * applies it now if the camera streams. For testing from a computer:
      * adb shell am start -n com.iknalos.spectrallive/.MainActivity --ei usb_limit_mbps 80
      */
     fun setUsbLimit(mbps: Int) {
-        val mb = mbps.coerceIn(0, 1000)
+        val mb = if (mbps < 0) -1 else mbps.coerceAtMost(1000)
         prefs.edit().putInt("usb_limit_mbps", mb).apply()
-        log("USB bandwidth limit chosen: " + if (mb > 0) "$mb MB/s" else "the camera's own")
+        log("USB bandwidth limit chosen: " + when { mb > 0 -> "$mb MB/s"; mb < 0 -> "off"; else -> "the camera's own" })
         val s = session ?: return
         s.usbLimitBps = usbLimit()
         if (!s.streaming || !requestedExposure.isFinite()) return
@@ -536,11 +538,15 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             try {
                 val line = health.line()
                 val s = session
+                // the phone's line goes in as an argument: its own "%" signs are not format codes
                 if (s != null && s.streaming)
-                    log("Phone: $line | camera %.1f fps, %d received, %d broken, %d restarts, %d skipped while unpacking | %s"
-                        .format(s.fps, s.framesOk, s.framesBad, s.restarts, s.dropped, s.streamHealth))
+                    log("Phone: %s | camera %.1f fps, %s, %d received, %d broken, %d restarts, %d skipped while unpacking | %s"
+                        .format(line, s.fps, s.temperatureNow() ?: "temperature unknown", s.framesOk, s.framesBad,
+                            s.restarts, s.dropped, s.streamHealth))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Throwable) {
-                if (e is CancellationException) throw e
+                log("Phone health line failed: $e")
             }
         }
     }
@@ -992,7 +998,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         appendLine("Connection: $conn — $connText")
         val s = session
         if (s != null) {
-            appendLine("USB: ${s.usbSpeed ?: "?"}; bandwidth limit chosen: ${usbLimit()?.let { "${it / 1_000_000} MB/s" } ?: "the camera's own"}")
+            appendLine("USB: ${s.usbSpeed ?: "?"}; bandwidth limit chosen: ${usbLimit()?.let { if (it < 0) "off" else "${it / 1_000_000} MB/s" } ?: "the camera's own"}")
             s.info?.let { i ->
                 appendLine("Camera: ${i.manufacturer} ${i.model}${if (i.family.isNotEmpty()) " (${i.family})" else ""}, serial ${i.serial}, version ${i.deviceVersion}")
                 appendLine("GenCP ${i.genCpVersion}, U3V ${i.u3vVersion}, max command ${i.maxCommandBytes} B, max reply ${i.maxAckBytes} B, stream channels ${i.streamChannels}, capability 0x%X".format(i.capability))

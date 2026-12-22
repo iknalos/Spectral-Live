@@ -45,6 +45,9 @@ class RealCameraXmlTest {
         println("DeviceLinkThroughputLimit ${n.typeOf("DeviceLinkThroughputLimit")}: ${n.describe("DeviceLinkThroughputLimit")}, " +
             "min ${try { n.intMin("DeviceLinkThroughputLimit") } catch (e: Exception) { "ERROR ${e.message}" }}, " +
             "max ${try { n.intMax("DeviceLinkThroughputLimit") } catch (e: Exception) { "ERROR ${e.message}" }}")
+        // build 14: the range and step come from the indexed node (the top is a register, zero here)
+        assertEquals(8_000_000L, n.intMin("DeviceLinkThroughputLimit"))
+        assertEquals(10_000L, n.intInc("DeviceLinkThroughputLimit"))
         n.setInt("DeviceLinkThroughputLimit", 80_000_000)
         assertEquals(80_000_000L, n.getInt("DeviceLinkThroughputLimit"))
         val broken = used.filter { n.has(it) && n.describe(it).startsWith("(") && !n.describe(it).startsWith("(not") }

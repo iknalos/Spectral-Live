@@ -222,7 +222,14 @@ class AndroidUsbLink(private val manager: UsbManager, val device: UsbDevice) : U
             val n = conn.controlTransfer(0x82, 0x00, 0, ep.address, b, 2, 500)
             return if (n < 2) "no answer ($n)" else if (b[0].toInt() and 1 != 0) "HALTED" else "ok"
         }
-        return "control out ${status(ctrlOut)}, control in ${status(ctrlIn)}, image ${status(streamEp)}"
+        // the device's own status: bits 2 and 3 say whether it may put the link in U1 / U2 sleep
+        val d = ByteArray(2)
+        val n = conn.controlTransfer(0x80, 0x00, 0, 0, d, 2, 500)
+        val dev = if (n < 2) "no answer ($n)" else {
+            val b = d[0].toInt()
+            "link sleep U1 ${if (b and 4 != 0) "on" else "off"}, U2 ${if (b and 8 != 0) "on" else "off"}"
+        }
+        return "camera $dev, control out ${status(ctrlOut)}, control in ${status(ctrlIn)}, image ${status(streamEp)}"
     }
 
     override val streamMaxPacket: Int get() = streamEp.maxPacketSize
